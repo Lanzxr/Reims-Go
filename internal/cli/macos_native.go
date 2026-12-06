@@ -78,7 +78,7 @@ func requireDirectNetwork(vm driver.VMInfo) error {
 	}
 	mode, _ := vm.DriverData["network_mode"].(string)
 	extra, _ := vm.DriverData["extra_args"].(string)
-	if mode == "bridge" || reims.PacketBridgeSocket(extra) != "" || reims.PacketBridgePort(extra) > 0 {
+	if mode == "bridge" || mode == "proxy" || reims.PacketBridgeSocket(extra) != "" || reims.PacketBridgePort(extra) > 0 || reims.ProxyBridgeSocket(extra) != "" {
 		return networkmsg.Error("cli_managed_required", nil)
 	}
 	return nil
@@ -94,7 +94,7 @@ func checkDirectMacOSNetwork(ctx context.Context, cfg *config.Config, name strin
 	if err != nil {
 		return err
 	}
-	if d.NetworkMode == "bridge" || reims.PacketBridgeSocket(d.ExtraArgs) != "" || reims.PacketBridgePort(d.ExtraArgs) > 0 {
+	if d.NetworkMode == "bridge" || d.NetworkMode == "proxy" || reims.PacketBridgeSocket(d.ExtraArgs) != "" || reims.PacketBridgePort(d.ExtraArgs) > 0 || reims.ProxyBridgeSocket(d.ExtraArgs) != "" {
 		return networkmsg.Error("cli_managed_required", nil)
 	}
 	return nil

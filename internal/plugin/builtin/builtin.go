@@ -35,6 +35,7 @@ const (
 	IDClipboard        = "builtin.bridge.clipboard"
 	IDInput            = "builtin.input"
 	IDNpcapBridge      = "builtin.network.npcap"
+	IDProxyBridge      = "builtin.network.proxy"
 	IDComputerUse      = "builtin.computer-use"
 )
 
@@ -43,6 +44,7 @@ const (
 	ServiceGuestToolsTransport = "guest-tools.transport"
 	ServiceHostInput           = "host.input"
 	ServiceNpcapBridge         = "network.npcap"
+	ServiceProxyBridge         = "network.proxy"
 	ServiceComputerUse         = "computer-use.console"
 )
 
@@ -64,6 +66,8 @@ type HostCallbacks struct {
 	// 返回取消并等待本次恢复任务结束的清理函数，由插件 scope 先于通道释放执行。
 	RestorePacketBridges   func(context.Context) func()
 	StopPacketBridges      func()
+	RestoreProxyBridges    func(context.Context) func()
+	StopProxyBridges       func()
 	OnInstallGuidesChanged func()
 	SyncInstallGuides      func()
 	// GetSetting returns a saved plugin setting value (empty vmName = app scope).
@@ -98,6 +102,7 @@ func RegisterAll(reg *plugin.Registry, cb HostCallbacks, desiredFn func(id strin
 		defClipboard(ver, desiredFn),
 		defInput(ver, cb, desiredFn),
 		defNpcapBridge(ver, cb, desiredFn),
+		defProxyBridge(ver, cb, desiredFn),
 		defComputerUse(ver, desiredFn),
 		defAppWindow(ver, cb, desiredFn),
 		defDownloaderParallel(ver, cb, desiredFn),
@@ -181,7 +186,8 @@ func defGuestTools(ver string, cb HostCallbacks, desiredFn func(string, bool) bo
 						rec, _ := reims.ReadNetworkRecord(p.VMDir)
 						netEnabled, _ := reims.ReadVMNetworkEnabled(p.VMDir)
 						mode := reims.EffectiveNetworkMode(netEnabled, p.ExtraArgs, rec)
-						if mode == "bridge" && sc.Registry().IsActive(IDNpcapBridge) {
+						if (mode == "bridge" && sc.Registry().IsActive(IDNpcapBridge)) ||
+							(mode == "proxy" && sc.Registry().IsActive(IDProxyBridge)) {
 							loc := i18n.Auto
 							if cb.GetConfig != nil {
 								loc = cb.GetConfig().Locale
@@ -472,6 +478,244 @@ func defNpcapBridge(ver string, cb HostCallbacks, desiredFn func(string, bool) b
 					intent.Args = append(intent.Args, plugin.ArgFragment{
 						PluginID: IDNpcapBridge,
 						Key:      "bridge-network",
+						Tokens:   tokens,
+						Builtin:  true,
+						Priority: 78,
+					})
+					return intent, nil
+				},
+			})
+			return nil
+		},
+	}
+}
+
+func defProxyBridge(ver string, cb HostCallbacks, desiredFn func(string, bool) bool) plugin.PluginDef {
+	minPort := 1.0
+	maxPort := 65535.0
+	return plugin.PluginDef{
+		Manifest: plugin.Manifest{
+			Schema:  1,
+			ID:      IDProxyBridge,
+			Version: ver,
+			Name:    plugin.LocalizedText{ZhCN: "代理网络网关", EnUS: "Proxy Network Bridge"},
+			Description: plugin.LocalizedText{
+				ZhCN: "轻量级 Rust 用户态 SOCKS5 / HTTP 代理网关，内置 Kill Switch 强制接管虚拟机全部出站流量（无 VM 使用代理时零进程开销）",
+				EnUS: "Lightweight Rust userspace SOCKS5 / HTTP CONNECT bridge enforcing strict kill-switch proxy routing for VM outbound traffic",
+			},
+			Publisher:      "Reims-Go",
+			License:        "Apache-2.0",
+			Icon:           iconProxy,
+			Provides:       []plugin.ServiceProvision{{Service: ServiceProxyBridge, Version: "1.0.0"}},
+			Permissions:    []string{"vm:intent"},
+			DefaultEnabled: true,
+			Settings: &plugin.SettingsSchema{
+				Title: plugin.LocalizedText{ZhCN: "代理网关设置", EnUS: "Proxy Bridge Settings"},
+				Group: "network",
+				Scope: "both",
+				Order: []string{
+					"protocol", "proxy_host", "proxy_port", "username", "password",
+					"dns_mode", "dns_upstream", "enable_udp", "block_lan", "reset_on_switch",
+				},
+				Properties: map[string]plugin.SettingProperty{
+					"protocol": {
+						Type:  "string",
+						Title: plugin.LocalizedText{ZhCN: "上游代理协议", EnUS: "Proxy protocol"},
+						Description: plugin.LocalizedText{
+							ZhCN: "默认使用 SOCKS5（支持 UDP）；HTTP CONNECT 仅转发 TCP 流量",
+							EnUS: "SOCKS5 (default, supports UDP) or HTTP CONNECT (TCP only)",
+						},
+						Enum: []string{"socks5", "http"},
+						EnumLabels: []plugin.LocalizedText{
+							{ZhCN: "SOCKS5（默认）", EnUS: "SOCKS5"},
+							{ZhCN: "HTTP CONNECT", EnUS: "HTTP"},
+						},
+						Default: "socks5",
+						Effect:  "immediate",
+						Scope:   "both",
+						Group:   "network",
+					},
+					"proxy_host": {
+						Type:  "string",
+						Title: plugin.LocalizedText{ZhCN: "代理地址", EnUS: "Proxy host"},
+						Description: plugin.LocalizedText{
+							ZhCN: "宿主机本机代理通常填写 127.0.0.1（例如 Clash / Mihomo / v2ray 本地监听地址）",
+							EnUS: "Upstream proxy hostname or IP on host (e.g. 127.0.0.1)",
+						},
+						Default: "127.0.0.1",
+						Effect:  "immediate",
+						Scope:   "both",
+						Group:   "network",
+					},
+					"proxy_port": {
+						Type:  "integer",
+						Title: plugin.LocalizedText{ZhCN: "代理端口", EnUS: "Proxy port"},
+						Description: plugin.LocalizedText{
+							ZhCN: "上游代理软件的监听端口（SOCKS5 常见 1080/7890/10808）",
+							EnUS: "Listening port of the upstream proxy server (1-65535)",
+						},
+						Default: 1080,
+						Minimum: &minPort,
+						Maximum: &maxPort,
+						Effect:  "immediate",
+						Scope:   "both",
+						Group:   "network",
+					},
+					"username": {
+						Type:  "string",
+						Title: plugin.LocalizedText{ZhCN: "代理用户名", EnUS: "Username"},
+						Description: plugin.LocalizedText{
+							ZhCN: "可选：代理服务器无鉴权时留空",
+							EnUS: "Optional proxy authentication username",
+						},
+						Default: "",
+						Effect:  "immediate",
+						Scope:   "both",
+						Group:   "network",
+					},
+					"password": {
+						Type:  "string",
+						Title: plugin.LocalizedText{ZhCN: "代理密码", EnUS: "Password"},
+						Description: plugin.LocalizedText{
+							ZhCN: "使用 Windows DPAPI 加密保存，仅经由匿名管道下发给网关进程",
+							EnUS: "Stored encrypted via Windows DPAPI and delivered only over private stdin pipe",
+						},
+						Default: "",
+						Secret:  true,
+						Effect:  "immediate",
+						Scope:   "both",
+						Group:   "network",
+					},
+					"dns_mode": {
+						Type:  "string",
+						Title: plugin.LocalizedText{ZhCN: "DNS 接管方式", EnUS: "DNS handling"},
+						Description: plugin.LocalizedText{
+							ZhCN: "proxy_tcp 将客体 DNS 查询经代理安全转发；fake_ip 由网桥本地分配虚拟 IP 并带域名经代理握手",
+							EnUS: "proxy_tcp tunnels DNS TCP queries through proxy; fake_ip answers locally from 198.18.0.0/15",
+						},
+						Enum: []string{"proxy_tcp", "fake_ip"},
+						EnumLabels: []plugin.LocalizedText{
+							{ZhCN: "代理远端解析 (proxy_tcp)", EnUS: "Proxy TCP"},
+							{ZhCN: "Fake-IP 虚拟映射", EnUS: "Fake-IP"},
+						},
+						Default: "proxy_tcp",
+						Effect:  "immediate",
+						Scope:   "both",
+						Group:   "network",
+					},
+					"dns_upstream": {
+						Type:  "string",
+						Title: plugin.LocalizedText{ZhCN: "远端 DNS 服务器", EnUS: "Remote DNS upstream"},
+						Description: plugin.LocalizedText{
+							ZhCN: "proxy_tcp 模式下经由代理访问的 DNS 服务器（默认 1.1.1.1:53）",
+							EnUS: "DNS resolver queried through the proxy in proxy_tcp mode",
+						},
+						Default: "1.1.1.1:53",
+						Effect:  "immediate",
+						Scope:   "both",
+						Group:   "network",
+					},
+					"enable_udp": {
+						Type:  "boolean",
+						Title: plugin.LocalizedText{ZhCN: "允许 SOCKS5 UDP 转发", EnUS: "Enable SOCKS5 UDP relay"},
+						Description: plugin.LocalizedText{
+							ZhCN: "仅 SOCKS5 模式生效；HTTP 模式下非 53 端口 UDP 流量将被 Kill Switch 丢弃",
+							EnUS: "Effective in SOCKS5 mode only; HTTP mode drops non-DNS UDP packets",
+						},
+						Default: true,
+						Effect:  "immediate",
+						Scope:   "both",
+						Group:   "network",
+					},
+					"block_lan": {
+						Type:  "boolean",
+						Title: plugin.LocalizedText{ZhCN: "阻止访问宿主机内网 (RFC1918 / CGNAT)", EnUS: "Block private LAN access"},
+						Description: plugin.LocalizedText{
+							ZhCN: "在网桥边界阻断 10/8、172.16/12、192.168/16 与 100.64/10，防止代理策略直连宿主机局域网",
+							EnUS: "Block RFC1918 and CGNAT ranges at the bridge boundary to isolate host LANs",
+						},
+						Default: true,
+						Effect:  "immediate",
+						Scope:   "both",
+						Group:   "network",
+					},
+					"reset_on_switch": {
+						Type:  "boolean",
+						Title: plugin.LocalizedText{ZhCN: "切换代理时断开存量连接", EnUS: "Reset active flows on switch"},
+						Description: plugin.LocalizedText{
+							ZhCN: "热切换代理协议、端口或 LAN 策略时立即重置活跃 TCP/UDP 会话，确保新策略立刻生效",
+							EnUS: "Close existing proxied flows immediately when proxy settings change",
+						},
+						Default: true,
+						Effect:  "immediate",
+						Scope:   "both",
+						Group:   "network",
+					},
+				},
+			},
+		},
+		Source:  plugin.SourceBuiltin,
+		Trust:   plugin.TrustOfficial,
+		Desired: desiredFn(IDProxyBridge, true),
+		Activate: func(ctx context.Context, sc *plugin.Scope) error {
+			sc.Provide(ServiceProxyBridge, "1.0.0", struct{}{})
+			sc.OnDispose(func() {
+				if cb.StopProxyBridges != nil {
+					cb.StopProxyBridges()
+				}
+			})
+			if cb.RestoreProxyBridges != nil {
+				sc.OnDispose(cb.RestoreProxyBridges(context.WithoutCancel(ctx)))
+			}
+			sc.Registry().Hooks().Subscribe(sc, plugin.HookRegistration{
+				Event:           plugin.EventVMBeforeStart,
+				Builtin:         true,
+				Blocking:        true,
+				BlockingAllowed: true,
+				Handler: func(_ context.Context, raw any) (any, error) {
+					p, ok := raw.(plugin.BeforeStartPayload)
+					if !ok || p.VMDir == "" || p.DriverID != IDDriverReimsMacOS {
+						return nil, nil
+					}
+					intent := plugin.StartIntent{PluginID: IDProxyBridge}
+					rec, err := reims.ReadNetworkRecord(p.VMDir)
+					if err != nil || rec.Corrupt || rec.Pending {
+						return intent, nil
+					}
+					netEnabled, _ := reims.ReadVMNetworkEnabled(p.VMDir)
+					mode := reims.EffectiveNetworkMode(netEnabled, p.ExtraArgs, rec)
+					if mode != "proxy" {
+						intent.ClearKeys = append(intent.ClearKeys, "bridge-proxy-network")
+						return intent, nil
+					}
+					if gtCfg, ok, gtErr := guesttools.ReadVMConfigStrict(p.VMDir); gtErr != nil {
+						intent.BlockReason = networkmsg.Error("management_channel", gtErr).Error()
+						return intent, nil
+					} else if ok && gtCfg.HostDNSEnabled {
+						intent.BlockReason = networkmsg.Error("proxy_host_dns_conflict", nil).Error()
+						return intent, nil
+					}
+					mac, err := reims.ReadVMNetworkMAC(p.VMDir)
+					if err != nil {
+						return nil, err
+					}
+					tmpDir := ""
+					if cb.GetConfig != nil {
+						cfg := cb.GetConfig()
+						tmpDir = cfg.TempDir()
+					}
+					sockPath := rec.SocketPath
+					if sockPath == "" {
+						sockPath = reims.VMUnixSocketPath(p.VMDir, tmpDir, p.VMName, "proxy.sock")
+					}
+					tokens, err := reims.ProxyBridgeUnixTokens(mac, sockPath)
+					if err != nil {
+						return nil, err
+					}
+					// 键名按字典序排在 guest-tools-network 之前，确保带固定 addr=0x3 的主网卡先于管理网卡声明。
+					intent.Args = append(intent.Args, plugin.ArgFragment{
+						PluginID: IDProxyBridge,
+						Key:      "bridge-proxy-network",
 						Tokens:   tokens,
 						Builtin:  true,
 						Priority: 78,

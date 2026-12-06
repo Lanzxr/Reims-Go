@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Nwflower/reims-go/internal/driver"
+	"github.com/Nwflower/reims-go/internal/guesttools"
 	"github.com/Nwflower/reims-go/internal/host"
 	"github.com/Nwflower/reims-go/internal/i18n"
 	"github.com/Nwflower/reims-go/internal/macos/macosdriver"
@@ -23,6 +24,7 @@ import (
 	"github.com/Nwflower/reims-go/internal/packetbridge"
 	"github.com/Nwflower/reims-go/internal/plugin"
 	"github.com/Nwflower/reims-go/internal/plugin/builtin"
+	"github.com/Nwflower/reims-go/internal/proxybridge"
 	"github.com/Nwflower/reims-go/internal/qmp"
 	rt "github.com/Nwflower/reims-go/internal/runtime"
 	"github.com/Nwflower/reims-go/internal/vmstart"
@@ -116,15 +118,21 @@ func (a *App) ApplyVMSettings(opts reims.SetOpts) (err error) {
 	} else if record.Pending {
 		return networkmsg.Error("packet_pending", nil)
 	}
-	if cur.NetworkMode == "bridge" {
+	if cur.NetworkMode == "bridge" || cur.NetworkMode == "proxy" {
 		if opts.Network != nil {
 			return networkmsg.Error("mode_managed", nil)
 		}
 		if opts.ExtraArgs != nil {
 			nextExtra := *opts.ExtraArgs
-			if reims.NetworkMode(false, nextExtra) == "custom" ||
-				!sameSocketPath(reims.PacketBridgeSocket(nextExtra), reims.PacketBridgeSocket(cur.ExtraArgs)) ||
-				reims.PacketBridgePort(nextExtra) != reims.PacketBridgePort(cur.ExtraArgs) {
+			mismatch := reims.NetworkMode(false, nextExtra) == "custom"
+			if cur.NetworkMode == "bridge" {
+				mismatch = mismatch ||
+					!sameSocketPath(reims.PacketBridgeSocket(nextExtra), reims.PacketBridgeSocket(cur.ExtraArgs)) ||
+					reims.PacketBridgePort(nextExtra) != reims.PacketBridgePort(cur.ExtraArgs)
+			} else {
+				mismatch = mismatch || !sameSocketPath(reims.ProxyBridgeSocket(nextExtra), reims.ProxyBridgeSocket(cur.ExtraArgs))
+			}
+			if mismatch {
 				return networkmsg.Error("parameters_managed", nil)
 			}
 		}
@@ -282,9 +290,11 @@ func clearManagedNetworkLedger(vmDir string) {
 		return
 	}
 	changed := false
-	if _, ok := ledger.Owners[builtin.IDNpcapBridge]; ok {
-		delete(ledger.Owners, builtin.IDNpcapBridge)
-		changed = true
+	for _, ownerID := range []string{builtin.IDNpcapBridge, builtin.IDProxyBridge} {
+		if _, ok := ledger.Owners[ownerID]; ok {
+			delete(ledger.Owners, ownerID)
+			changed = true
+		}
 	}
 	if frags, ok := ledger.Owners[builtin.IDGuestTools]; ok {
 		kept := frags[:0]
@@ -395,6 +405,33 @@ func (a *App) GetVMNetworkSettings(name string) (result VMNetworkSettings, err e
 			result.Ready = false
 			result.Notes = append(result.Notes, networkmsg.Summary(err, a.locale()))
 		}
+	} else if d.NetworkMode == "proxy" {
+		transportOK := true
+		if result.Running || reims.HasSuspendState(d.Directory) {
+			sock := reims.ProxyBridgeSocket(d.ExtraArgs)
+			transportOK = sock != "" && (record.SocketPath == "" || sameSocketPath(sock, record.SocketPath))
+			if err := requireExistingUnixNetwork(d); err != nil {
+				transportOK = false
+				result.Notes = append(result.Notes, networkmsg.Summary(err, a.locale()))
+			}
+		}
+		result.Ready = result.Ready && transportOK
+		if !a.proxyPluginEnabled() {
+			result.Ready = false
+			result.Notes = append(result.Notes, networkmsg.Text(a.locale(), "err.proxy_plugin_disabled"))
+		}
+		if _, err := proxybridge.ResolveExecutable(a.currentDataRoot()); err != nil {
+			result.Ready = false
+			result.Notes = append(result.Notes, networkmsg.Summary(err, a.locale()))
+		}
+		if err := a.checkProxyHostDNSConflict(d.Directory); err != nil {
+			result.Ready = false
+			result.Notes = append(result.Notes, networkmsg.Summary(err, a.locale()))
+		}
+		if _, err := a.proxyBridgeConfigForVM(d.Name, d.Directory, "", ""); err != nil {
+			result.Ready = false
+			result.Notes = append(result.Notes, networkmsg.Summary(err, a.locale()))
+		}
 	}
 	return result, nil
 }
@@ -408,11 +445,22 @@ func (a *App) applyVMNetwork(parent context.Context, name, mode, uplink string) 
 	if err := a.requireWritableDataRoot(); err != nil {
 		return VMNetworkSettings{}, err
 	}
-	if mode != "off" && mode != "nat" && mode != "bridge" {
+	if mode != "off" && mode != "nat" && mode != "bridge" && mode != "proxy" {
 		return VMNetworkSettings{}, networkmsg.Error("mode_invalid", nil)
 	}
 	if mode == "bridge" && !a.npcapPluginEnabled() {
 		return VMNetworkSettings{}, networkmsg.Error("plugin_disabled", nil)
+	}
+	if mode == "proxy" {
+		if !a.proxyPluginEnabled() {
+			return VMNetworkSettings{}, networkmsg.Error("proxy_plugin_disabled", nil)
+		}
+		if _, err := proxybridge.ResolveExecutable(a.currentDataRoot()); err != nil {
+			return VMNetworkSettings{}, err
+		}
+		if _, err := a.proxyBridgeConfigForVM(name, "", "", ""); err != nil {
+			return VMNetworkSettings{}, err
+		}
 	}
 	unlock := a.lockVMNetwork(name)
 	defer unlock()
@@ -452,10 +500,11 @@ func (a *App) applyVMNetwork(parent context.Context, name, mode, uplink string) 
 	}
 	if record.Corrupt {
 		a.stopPacketBridge(d.Name)
+		a.stopProxyBridge(d.Name)
 		if err := reims.RemoveNetworkRecord(d.Directory); err != nil {
 			return VMNetworkSettings{}, err
 		}
-		cleaned := reims.StripGuestToolsNetworkArgs(reims.StripPacketBridgeArgs(d.ExtraArgs))
+		cleaned := reims.StripGuestToolsNetworkArgs(reims.StripProxyBridgeArgs(reims.StripPacketBridgeArgs(d.ExtraArgs)))
 		if cleaned != d.ExtraArgs {
 			if err := c.Set(ctx, reims.SetOpts{Name: d.Name, ExtraArgs: &cleaned}, io.Discard, io.Discard); err != nil {
 				return VMNetworkSettings{}, networkmsg.Error("config_save", err)
@@ -482,6 +531,11 @@ func (a *App) applyVMNetwork(parent context.Context, name, mode, uplink string) 
 	}
 	if d.NetworkMode == "custom" {
 		return VMNetworkSettings{}, networkmsg.Error("custom_topology", nil)
+	}
+	if mode == "proxy" {
+		if err := a.checkProxyHostDNSConflict(d.Directory); err != nil {
+			return VMNetworkSettings{}, err
+		}
 	}
 	var selected packetbridge.Adapter
 	if mode == "bridge" {
@@ -521,12 +575,16 @@ func (a *App) recoverPacketNetwork(ctx context.Context, c networkControlClient, 
 		if prevMode == "off" && record.PreviousUplinkGUID != "" && !record.PreviousNetwork {
 			prevMode = "bridge"
 		}
+		if prevMode == "off" && reims.ProxyBridgeSocket(record.PreviousExtra) != "" && !record.PreviousNetwork {
+			prevMode = "proxy"
+		}
 	}
 	return networkRollback(ctx, func(recoveryCtx context.Context) error {
 		if err := c.Set(recoveryCtx, reims.SetOpts{Name: d.Name, Network: &record.PreviousNetwork, ExtraArgs: &record.PreviousExtra}, io.Discard, io.Discard); err != nil {
 			return err
 		}
 		a.stopPacketBridge(d.Name)
+		a.stopProxyBridge(d.Name)
 		if prevMode == "bridge" {
 			restored := reims.NetworkRecord{
 				Version:    1,
@@ -539,6 +597,17 @@ func (a *App) recoverPacketNetwork(ctx context.Context, c networkControlClient, 
 				restored.SocketPath = reims.VMUnixSocketPath(d.Directory, a.tempDir(), d.Name, "bridge.sock")
 			}
 			return reims.SaveNetworkRecord(d.Directory, restored)
+		}
+		if prevMode == "proxy" {
+			sock := reims.ProxyBridgeSocket(record.PreviousExtra)
+			if sock == "" {
+				sock = reims.VMUnixSocketPath(d.Directory, a.tempDir(), d.Name, "proxy.sock")
+			}
+			return reims.SaveNetworkRecord(d.Directory, reims.NetworkRecord{
+				Version:    1,
+				Mode:       "proxy",
+				SocketPath: sock,
+			})
 		}
 		clearManagedNetworkLedger(d.Directory)
 		return reims.RemoveNetworkRecord(d.Directory)
@@ -639,6 +708,328 @@ func (a *App) startPacketBridgeRestore(parent context.Context, restore func(cont
 	return func() {
 		cancel()
 		<-done
+	}
+}
+
+func (a *App) checkProxyHostDNSConflict(vmDir string) error {
+	if strings.TrimSpace(vmDir) == "" {
+		return nil
+	}
+	gtCfg, ok, err := guesttools.ReadVMConfigStrict(vmDir)
+	if err != nil {
+		return networkmsg.Error("management_channel", err)
+	}
+	if ok && gtCfg.HostDNSEnabled {
+		return networkmsg.Error("proxy_host_dns_conflict", nil)
+	}
+	return nil
+}
+
+func settingInt(raw any) (int, bool) {
+	switch v := raw.(type) {
+	case int:
+		return v, true
+	case int64:
+		return int(v), true
+	case float64:
+		return int(v), true
+	case json.Number:
+		n, err := v.Int64()
+		return int(n), err == nil
+	case string:
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		return n, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func sameProxyRuntimeConfig(a, b proxybridge.Config) bool {
+	return a.Protocol == b.Protocol &&
+		a.Host == b.Host &&
+		a.Port == b.Port &&
+		a.Username == b.Username &&
+		a.Password == b.Password &&
+		a.EnableUDP == b.EnableUDP &&
+		a.DNSMode == b.DNSMode &&
+		a.DNSUpstream == b.DNSUpstream &&
+		a.BlockLAN == b.BlockLAN &&
+		a.ResetOnSwitch == b.ResetOnSwitch
+}
+
+func (a *App) proxyBridgeConfigForVM(name, vmDir, mac, sockPath string) (proxybridge.Config, error) {
+	a.mu.Lock()
+	mgr := a.pluginMgr
+	root := a.cfg.DataRoot
+	a.mu.Unlock()
+
+	cfg := proxybridge.Config{
+		Protocol:      proxybridge.DefaultProtocol,
+		Host:          proxybridge.DefaultHost,
+		Port:          proxybridge.DefaultPort,
+		EnableUDP:     true,
+		DNSMode:       proxybridge.DefaultDNSMode,
+		DNSUpstream:   proxybridge.DefaultDNSUpstream,
+		BlockLAN:      true,
+		ResetOnSwitch: true,
+		GuestMAC:      mac,
+		SocketPath:    sockPath,
+		VMDir:         vmDir,
+		QEMUPath:      a.activeQemuPath(),
+		DataRoot:      root,
+	}
+	if mgr != nil {
+		vmKey := vmKeyForDriver(driver.BuiltinReimsMacOSDriverID, name)
+		vals := mgr.GetSettings(builtin.IDProxyBridge, vmKey, false)
+		if s, ok := vals["protocol"].(string); ok {
+			cfg.Protocol = s
+		}
+		if s, ok := vals["proxy_host"].(string); ok {
+			cfg.Host = s
+		}
+		if p, ok := settingInt(vals["proxy_port"]); ok {
+			cfg.Port = p
+		}
+		if s, ok := vals["username"].(string); ok {
+			cfg.Username = s
+		}
+		if s, ok := vals["dns_mode"].(string); ok {
+			cfg.DNSMode = s
+		}
+		if s, ok := vals["dns_upstream"].(string); ok {
+			cfg.DNSUpstream = s
+		}
+		if b, ok := vals["enable_udp"].(bool); ok {
+			cfg.EnableUDP = b
+		}
+		if b, ok := vals["block_lan"].(bool); ok {
+			cfg.BlockLAN = b
+		}
+		if b, ok := vals["reset_on_switch"].(bool); ok {
+			cfg.ResetOnSwitch = b
+		}
+		pw, pwErr := mgr.SecretSetting(builtin.IDProxyBridge, vmKey, "password")
+		if errors.Is(pwErr, plugin.ErrSecretEmpty) && vmKey != "" {
+			pw, pwErr = mgr.SecretSetting(builtin.IDProxyBridge, "", "password")
+		}
+		if errors.Is(pwErr, plugin.ErrSecretEmpty) {
+			pw, pwErr = "", nil
+		}
+		if pwErr != nil {
+			return cfg, networkmsg.Error("proxy_config", pwErr)
+		}
+		cfg.Password = pw
+	}
+	return proxybridge.Validate(cfg)
+}
+
+func (a *App) ensureProxyBridge(d reims.VMDetail, mac, socketPath string) (*proxybridge.Bridge, error) {
+	if !a.proxyPluginEnabled() {
+		return nil, networkmsg.Error("proxy_plugin_disabled", nil)
+	}
+	socketPath = normalizeSocketPath(socketPath)
+	cfg, err := a.proxyBridgeConfigForVM(d.Name, d.Directory, mac, socketPath)
+	if err != nil {
+		return nil, err
+	}
+
+	a.proxyMu.Lock()
+	if a.proxyBridgesStopped {
+		a.proxyMu.Unlock()
+		return nil, networkmsg.Error("proxy_plugin_disabled", nil)
+	}
+	existing := a.proxyBridges[d.Name]
+	if existing != nil {
+		exCfg := existing.Config()
+		if sameSocketPath(exCfg.SocketPath, cfg.SocketPath) &&
+			exCfg.VMDir == cfg.VMDir &&
+			exCfg.QEMUPath == cfg.QEMUPath &&
+			exCfg.GuestMAC == cfg.GuestMAC {
+			a.proxyMu.Unlock()
+			if err := existing.UpdateProxy(cfg); err != nil {
+				return nil, err
+			}
+			return existing, nil
+		}
+		delete(a.proxyBridges, d.Name)
+		a.proxyMu.Unlock()
+		existing.Close()
+	} else {
+		a.proxyMu.Unlock()
+	}
+
+	bridge, err := proxybridge.Open(cfg, func(line string) { a.emitVMLog(d.Name, line) })
+	if err != nil {
+		return nil, err
+	}
+	a.proxyMu.Lock()
+	if a.proxyBridgesStopped {
+		a.proxyMu.Unlock()
+		bridge.Close()
+		return nil, networkmsg.Error("proxy_plugin_disabled", nil)
+	}
+	if a.proxyBridges == nil {
+		a.proxyBridges = map[string]*proxybridge.Bridge{}
+	}
+	if raced := a.proxyBridges[d.Name]; raced != nil {
+		a.proxyBridges[d.Name] = bridge
+		a.proxyMu.Unlock()
+		raced.Close()
+		return bridge, nil
+	}
+	a.proxyBridges[d.Name] = bridge
+	a.proxyMu.Unlock()
+	return bridge, nil
+}
+
+func (a *App) stopProxyBridge(name string) {
+	a.proxyMu.Lock()
+	bridge := a.proxyBridges[name]
+	delete(a.proxyBridges, name)
+	a.proxyMu.Unlock()
+	if bridge != nil {
+		bridge.Close()
+	}
+}
+
+func (a *App) closeProxyBridges() {
+	a.proxyMu.Lock()
+	a.proxyBridgesStopped = true
+	bridges := a.proxyBridges
+	a.proxyBridges = nil
+	a.proxyMu.Unlock()
+	for _, bridge := range bridges {
+		bridge.Close()
+	}
+}
+
+func (a *App) startProxyBridgeRestore(parent context.Context, restore func(context.Context)) func() {
+	ctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	a.proxyMu.Lock()
+	a.proxyBridgesStopped = false
+	a.proxyMu.Unlock()
+	go func() {
+		defer close(done)
+		restore(ctx)
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+func (a *App) syncProxyBridges(changedVMKey string) {
+	a.proxyMu.Lock()
+	snapshot := make(map[string]*proxybridge.Bridge, len(a.proxyBridges))
+	for name, b := range a.proxyBridges {
+		snapshot[name] = b
+	}
+	a.proxyMu.Unlock()
+	if len(snapshot) == 0 {
+		return
+	}
+	normalizedTarget := ""
+	if changedVMKey != "" {
+		normalizedTarget = a.normalizeVMKey(changedVMKey)
+	}
+	for name, b := range snapshot {
+		if normalizedTarget != "" && normalizedTarget != vmKeyForDriver(driver.BuiltinReimsMacOSDriverID, name) {
+			continue
+		}
+		cur := b.Config()
+		next, err := a.proxyBridgeConfigForVM(name, cur.VMDir, cur.GuestMAC, cur.SocketPath)
+		if err != nil {
+			a.emitVMLog(name, networkmsg.Text(a.locale(), "log.proxy_config_invalid"))
+			continue
+		}
+		if sameProxyRuntimeConfig(cur, next) {
+			continue
+		}
+		if err := b.UpdateProxy(next); err != nil {
+			a.emitVMLog(name, networkmsg.Text(a.locale(), "log.proxy_hotswitch_failed")+" "+networkmsg.Localize(err, a.locale()).Error())
+			continue
+		}
+		a.emitVMLog(name, networkmsg.Text(a.locale(), "log.proxy_hotswitched", "protocol", strings.ToUpper(next.Protocol), "endpoint", fmt.Sprintf("%s:%d", next.Host, next.Port)))
+	}
+}
+
+func (a *App) prepareProxyNetwork(ctx context.Context, c networkControlClient, d reims.VMDetail, record reims.NetworkRecord, preserveExisting bool) error {
+	if record.Corrupt {
+		return networkmsg.Error("record_invalid", nil)
+	}
+	if record.Pending {
+		return networkmsg.Error("packet_pending", nil)
+	}
+	if err := a.checkProxyHostDNSConflict(d.Directory); err != nil {
+		return err
+	}
+	var sockPath string
+	if preserveExisting {
+		if err := requireExistingUnixNetwork(d); err != nil {
+			return err
+		}
+		sockPath = normalizeSocketPath(reims.ProxyBridgeSocket(d.ExtraArgs))
+		if sockPath == "" {
+			return networkmsg.Error("packet_pending", nil)
+		}
+	} else {
+		sockPath = normalizeSocketPath(record.SocketPath)
+		if sockPath == "" {
+			sockPath = reims.VMUnixSocketPath(d.Directory, a.tempDir(), d.Name, "proxy.sock")
+		}
+		if !sameSocketPath(record.SocketPath, sockPath) || record.Mode != "proxy" {
+			updated := reims.NetworkRecord{
+				Version:    1,
+				Mode:       "proxy",
+				SocketPath: sockPath,
+			}
+			if err := reims.SaveNetworkRecord(d.Directory, updated); err != nil {
+				return err
+			}
+		}
+	}
+	mac, err := resolveVMNetworkMAC(ctx, c, d)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err = a.ensureProxyBridge(d, mac, sockPath)
+	return err
+}
+
+func (a *App) registerExistingProxyBridges(ctx context.Context) {
+	if ctx.Err() != nil || !a.proxyPluginEnabled() {
+		return
+	}
+	c, err := a.client()
+	if err != nil {
+		return
+	}
+	vms, err := c.List(ctx)
+	if err != nil {
+		return
+	}
+	for _, vm := range vms {
+		if ctx.Err() != nil {
+			return
+		}
+		if vm.State != "running" {
+			continue
+		}
+		d, err := c.Show(ctx, vm.Name)
+		if err != nil || reims.ProxyBridgeSocket(d.ExtraArgs) == "" {
+			continue
+		}
+		record, err := reims.ReadNetworkRecord(d.Directory)
+		if err == nil {
+			err = a.prepareProxyNetwork(ctx, c, d, record, true)
+		}
+		if err != nil {
+			a.emitVMLog(vm.Name, networkmsg.Text(a.locale(), "log.proxy_restore_failed")+" "+networkmsg.Localize(err, a.locale()).Error())
+		}
 	}
 }
 
@@ -855,6 +1246,15 @@ func (a *App) applyPacketNetwork(ctx context.Context, c networkControlClient, d 
 		}
 		record.UplinkGUID = selected.GUID
 		record.SocketPath = reims.VMUnixSocketPath(d.Directory, a.tempDir(), d.Name, "bridge.sock")
+	} else if mode == "proxy" {
+		if err := a.checkProxyHostDNSConflict(d.Directory); err != nil {
+			return err
+		}
+		if _, err := resolveVMNetworkMAC(ctx, c, d); err != nil {
+			return err
+		}
+		record.UplinkGUID = ""
+		record.SocketPath = reims.VMUnixSocketPath(d.Directory, a.tempDir(), d.Name, "proxy.sock")
 	}
 	if err := reims.SaveNetworkRecord(d.Directory, record); err != nil {
 		return err
@@ -874,12 +1274,13 @@ func (a *App) applyPacketNetwork(ctx context.Context, c networkControlClient, d 
 	}
 	network := mode == "nat"
 	verifyMode := mode
-	if mode == "bridge" {
+	if mode == "bridge" || mode == "proxy" {
 		verifyMode = "off"
 	}
 	restored, err := runNetworkTransaction(networkTransaction{
 		prepareHost: func() error {
 			a.stopPacketBridge(d.Name)
+			a.stopProxyBridge(d.Name)
 			return nil
 		},
 		commitConfig: func() error {
@@ -904,6 +1305,13 @@ func (a *App) applyPacketNetwork(ctx context.Context, c networkControlClient, d 
 					UplinkGUID: selected.GUID,
 				})
 			}
+			if mode == "proxy" {
+				return reims.SaveNetworkRecord(d.Directory, reims.NetworkRecord{
+					Version:    1,
+					Mode:       "proxy",
+					SocketPath: record.SocketPath,
+				})
+			}
 			return reims.RemoveNetworkRecord(d.Directory)
 		},
 		rollbackConfig: rollbackConfig,
@@ -915,7 +1323,7 @@ func (a *App) applyPacketNetwork(ctx context.Context, c networkControlClient, d 
 		}
 		return err
 	}
-	if mode != "bridge" {
+	if mode != "bridge" && mode != "proxy" {
 		a.mu.Lock()
 		srv := a.guestTools
 		a.mu.Unlock()

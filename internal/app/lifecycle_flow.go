@@ -204,6 +204,7 @@ func (a *App) stopVM(ctx context.Context, driverID, name string, force bool) err
 		}
 		if ref.DriverID == driver.BuiltinReimsMacOSDriverID {
 			a.stopPacketBridge(ref.Name)
+			a.stopProxyBridge(ref.Name)
 		}
 		a.mu.Lock()
 		delete(a.pendingChanges, key)
@@ -300,6 +301,7 @@ func (a *App) DeleteVM(driverID, name string, keepFiles bool) error {
 			a.cancelRebootWatcher(ref.Name)
 			stopVMMonitor(ref.Name)
 			a.stopPacketBridge(ref.Name)
+			a.stopProxyBridge(ref.Name)
 		}
 		w := vmstart.LineWriter(func(line string) { a.emitVMLogForDriver(ref.DriverID, ref.Name, line) })
 		var deleteErr error
@@ -330,6 +332,7 @@ func (a *App) DeleteVM(driverID, name string, keepFiles bool) error {
 			a.cancelRebootWatcher(ref.Name)
 			stopVMMonitor(ref.Name)
 			a.stopPacketBridge(ref.Name)
+			a.stopProxyBridge(ref.Name)
 		}
 		_ = a.StopAgentSession(ref.DriverID, ref.Name)
 		a.telemetryMu.Lock()

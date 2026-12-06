@@ -23,6 +23,7 @@ import (
 	"github.com/Nwflower/reims-go/internal/packetbridge"
 	"github.com/Nwflower/reims-go/internal/plugin"
 	"github.com/Nwflower/reims-go/internal/plugin/market"
+	"github.com/Nwflower/reims-go/internal/proxybridge"
 	rt "github.com/Nwflower/reims-go/internal/runtime"
 	"github.com/Nwflower/reims-go/internal/tray"
 	"github.com/Nwflower/reims-go/internal/version"
@@ -102,6 +103,9 @@ type App struct {
 	packetMu             sync.Mutex
 	packetBridges        map[string]*packetbridge.Bridge
 	packetBridgesStopped bool
+	proxyMu              sync.Mutex
+	proxyBridges         map[string]*proxybridge.Bridge
+	proxyBridgesStopped  bool
 	vmNetworkLocks       sync.Map
 	vmNetworkLocksMu     sync.Mutex
 	ctx                  context.Context
@@ -321,6 +325,7 @@ func (a *App) beforeClose(ctx context.Context) bool {
 
 func (a *App) shutdown(ctx context.Context) {
 	a.closePacketBridges()
+	a.closeProxyBridges()
 	if a.stopPoll != nil {
 		a.stopPoll()
 	}

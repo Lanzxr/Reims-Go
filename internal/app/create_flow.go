@@ -18,6 +18,7 @@ import (
 	"github.com/Nwflower/reims-go/internal/macos/reims"
 	"github.com/Nwflower/reims-go/internal/networkmsg"
 	"github.com/Nwflower/reims-go/internal/packetbridge"
+	"github.com/Nwflower/reims-go/internal/proxybridge"
 	rt "github.com/Nwflower/reims-go/internal/runtime"
 	"github.com/Nwflower/reims-go/internal/vmstart"
 )
@@ -250,11 +251,15 @@ func (a *App) createVMFlow(opts reims.CreateOpts, connectedDisplays func() []hos
 			a.emitVMLog(opts.Name, fmt.Sprintf("Warning: could not apply macOS language (%s): %v", guestLang, lerr))
 		}
 	}
-	if opts.NetworkMode == "bridge" {
-		if _, networkErr := a.applyVMNetwork(ctx, opts.Name, "bridge", opts.UplinkGUID); networkErr != nil {
-			err = networkmsg.Error("create_bridge_pending", networkErr, "name", opts.Name)
+	if opts.NetworkMode == "bridge" || opts.NetworkMode == "proxy" {
+		if _, networkErr := a.applyVMNetwork(ctx, opts.Name, opts.NetworkMode, opts.UplinkGUID); networkErr != nil {
+			errKey, logKey := "create_bridge_pending", "log.create_bridge_failed"
+			if opts.NetworkMode == "proxy" {
+				errKey, logKey = "create_proxy_pending", "log.create_proxy_failed"
+			}
+			err = networkmsg.Error(errKey, networkErr, "name", opts.Name)
 			finishTask(err)
-			a.emitVMLog(opts.Name, networkmsg.Text(a.locale(), "log.create_bridge_failed")+" "+networkmsg.Localize(networkErr, a.locale()).Error())
+			a.emitVMLog(opts.Name, networkmsg.Text(a.locale(), logKey)+" "+networkmsg.Localize(networkErr, a.locale()).Error())
 			a.emitStateChanged()
 			return err
 		}
@@ -285,8 +290,18 @@ func createInstallerTarget(opts reims.CreateOpts) (kind, version string) {
 	return "online", v
 }
 
-// 在分配磁盘前准备依赖，真正应用时仍重新检查出口。
+// 在分配磁盘前准备依赖，真正应用时仍重新检查出口或代理组件。
 func (a *App) prepareCreateNetwork(ctx context.Context, c networkControlClient, opts reims.CreateOpts) error {
+	if opts.NetworkMode == "proxy" {
+		if !a.proxyPluginEnabled() {
+			return networkmsg.Error("proxy_plugin_disabled", nil)
+		}
+		if _, err := proxybridge.ResolveExecutable(a.currentDataRoot()); err != nil {
+			return err
+		}
+		_, err := a.proxyBridgeConfigForVM(opts.Name, "", "", "")
+		return err
+	}
 	if opts.NetworkMode != "bridge" {
 		return nil
 	}

@@ -177,8 +177,8 @@ func (d *ReimsMacOSDriver) CloneCoW(ctx context.Context, sourceName, cloneName s
 		return err
 	}
 	audio, network, logs := src.Audio, src.Network, src.Logs
-	// 克隆默认回到 NAT，不能复用源虚拟机的独立帧端口。
-	if src.NetworkMode == "bridge" {
+	// 克隆默认回到 NAT，不能复用源虚拟机的独立帧通道或代理端口。
+	if src.NetworkMode == "bridge" || src.NetworkMode == "proxy" {
 		network = true
 	}
 	createOpts := reims.CreateOpts{Name: cloneName, SourceMode: "disk", Disk: overlayPath, DiskMode: "in-place", DiskController: src.DiskController, CPUs: src.CPUs, Memory: src.Memory, Graphics: src.Graphics, GPU: src.GPU, Resolution: src.Resolution, Displays: src.Displays, Capture: &src.Capture, Audio: &audio, Network: &network, SSHPort: clonePort, Logs: &logs, Start: false}

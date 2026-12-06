@@ -1,0 +1,268 @@
+package proxybridge
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestValidateAndControlLine(t *testing.T) {
+	cfg, err := Validate(Config{
+		Host: "127.0.0.1",
+		Port: 7890,
+	})
+	if err != nil {
+		t.Fatalf("Validate defaults: %v", err)
+	}
+	if cfg.Protocol != "socks5" || cfg.DNSMode != "proxy_tcp" || cfg.DNSUpstream != "1.1.1.1:53" {
+		t.Fatalf("unexpected defaults: %+v", cfg)
+	}
+
+	if _, err := Validate(Config{Protocol: "ftp", Host: "127.0.0.1", Port: 1080}); err == nil {
+		t.Fatal("expected error for unsupported protocol")
+	}
+	if _, err := Validate(Config{Protocol: "http", Host: "127.0.0.1", Port: 70000}); err == nil {
+		t.Fatal("expected error for out-of-range port")
+	}
+	if _, err := Validate(Config{Protocol: "socks5", Host: "127.0.0.1", Port: 1080, DNSMode: "doh"}); err == nil {
+		t.Fatal("expected error for invalid dns_mode")
+	}
+	if _, err := Validate(Config{Protocol: "socks5", Host: "127.0.0.1", Port: 1080, DNSUpstream: "not-an-ip"}); err == nil {
+		t.Fatal("expected error for invalid dns_upstream")
+	}
+
+	line, err := marshalControlLine(Config{
+		Protocol:    "http",
+		Host:        "127.0.0.1",
+		Port:        7890,
+		Username:    "",
+		Password:    "",
+		DNSUpstream: "8.8.8.8",
+	})
+	if err != nil {
+		t.Fatalf("marshalControlLine: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(line, &parsed); err != nil {
+		t.Fatalf("unmarshal control line: %v", err)
+	}
+	if parsed["username"] != nil || parsed["password"] != nil {
+		t.Fatalf("empty credentials must marshal to null to clear stale auth, got %+v", parsed)
+	}
+	if parsed["dns_upstream"] != "8.8.8.8:53" {
+		t.Fatalf("dns_upstream = %v, want 8.8.8.8:53", parsed["dns_upstream"])
+	}
+}
+
+func buildSynEthernetFrame() []byte {
+	// Ethernet (14B) + IPv4 (20B) + TCP SYN (20B) = 54B targeting 93.184.216.34:80
+	frame := make([]byte, 54)
+	copy(frame[0:6], []byte{0x52, 0x54, 0x00, 0x77, 0x00, 0x01})  // dst: gateway MAC
+	copy(frame[6:12], []byte{0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc}) // src: guest MAC
+	binary.BigEndian.PutUint16(frame[12:14], 0x0800)              // EtherType: IPv4
+
+	ip := frame[14:34]
+	ip[0] = 0x45
+	binary.BigEndian.PutUint16(ip[2:4], 40) // total length
+	ip[8] = 64                              // TTL
+	ip[9] = 6                               // TCP
+	copy(ip[12:16], []byte{10, 77, 0, 2})   // guest IP
+	copy(ip[16:20], []byte{93, 184, 216, 34})
+	var ipSum uint32
+	for i := 0; i < 20; i += 2 {
+		ipSum += uint32(binary.BigEndian.Uint16(ip[i : i+2]))
+	}
+	for ipSum > 0xffff {
+		ipSum = (ipSum & 0xffff) + (ipSum >> 16)
+	}
+	binary.BigEndian.PutUint16(ip[10:12], ^uint16(ipSum))
+
+	tcp := frame[34:54]
+	binary.BigEndian.PutUint16(tcp[0:2], 52124) // src port
+	binary.BigEndian.PutUint16(tcp[2:4], 80)    // dst port
+	binary.BigEndian.PutUint32(tcp[4:8], 1000)  // seq
+	tcp[12] = 0x50                              // data offset 20B
+	tcp[13] = 0x02                              // SYN
+	binary.BigEndian.PutUint16(tcp[14:16], 65535)
+
+	var tcpSum uint32
+	tcpSum += uint32(binary.BigEndian.Uint16(ip[12:14])) + uint32(binary.BigEndian.Uint16(ip[14:16]))
+	tcpSum += uint32(binary.BigEndian.Uint16(ip[16:18])) + uint32(binary.BigEndian.Uint16(ip[18:20]))
+	tcpSum += 6 + 20
+	for i := 0; i < 20; i += 2 {
+		tcpSum += uint32(binary.BigEndian.Uint16(tcp[i : i+2]))
+	}
+	for tcpSum > 0xffff {
+		tcpSum = (tcpSum & 0xffff) + (tcpSum >> 16)
+	}
+	binary.BigEndian.PutUint16(tcp[16:18], ^uint16(tcpSum))
+	return frame
+}
+
+func TestResolveExecutableMaterializesEmbeddedAndCleansStale(t *testing.T) {
+	if len(embeddedBridgeGzip) == 0 {
+		t.Skip("embedded binary not bundled on this platform")
+	}
+	dataRoot := t.TempDir()
+	staleDir := filepath.Join(dataRoot, "cache", "proxy-bridge")
+	if err := os.MkdirAll(staleDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staleFile := filepath.Join(staleDir, "reims-proxy-bridge-000000000000"+filepath.Ext(executableFileName()))
+	if err := os.WriteFile(staleFile, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	resolved, err := ResolveExecutable(dataRoot)
+	if err != nil {
+		t.Fatalf("ResolveExecutable(embedded): %v", err)
+	}
+	if !strings.HasPrefix(resolved, staleDir) || !isRegularFile(resolved) {
+		t.Fatalf("expected materialized binary inside %s, got %q", staleDir, resolved)
+	}
+	if _, err := os.Stat(staleFile); !os.IsNotExist(err) {
+		t.Fatalf("expected stale embedded binary removed, stat err=%v", err)
+	}
+	resolvedAgain, err := ResolveExecutable(dataRoot)
+	if err != nil || resolvedAgain != resolved {
+		t.Fatalf("cache hit ResolveExecutable = (%q, %v), want %q", resolvedAgain, err, resolved)
+	}
+
+	// Explicit broken REIMS_PROXY_BRIDGE_EXE must fail instead of silently falling back.
+	t.Setenv(EnvExecutable, filepath.Join(dataRoot, "missing.exe"))
+	if _, err := ResolveExecutable(dataRoot); err == nil {
+		t.Fatal("expected error when REIMS_PROXY_BRIDGE_EXE points to missing path")
+	}
+}
+
+func TestOpenHotSwitchAndCloseWithRealBinary(t *testing.T) {
+	if len(embeddedBridgeGzip) == 0 && strings.TrimSpace(os.Getenv(EnvExecutable)) == "" {
+		t.Skip("embedded reims-proxy-bridge binary not bundled on this platform")
+	}
+	dataRoot := t.TempDir()
+
+	httpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock http: %v", err)
+	}
+	defer httpLn.Close()
+	httpPort := httpLn.Addr().(*net.TCPAddr).Port
+
+	reqCh := make(chan string, 1)
+	go func() {
+		conn, err := httpLn.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 512)
+		n, _ := conn.Read(buf)
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		reqCh <- string(buf[:n])
+	}()
+
+	sockDir, err := os.MkdirTemp("", "pb*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "p.sock")
+	var logMu sync.Mutex
+	var logs []string
+	const secret = "super-secret-password-do-not-log"
+
+	b, err := Open(Config{
+		Protocol:      "socks5",
+		Host:          "127.0.0.1",
+		Port:          1,
+		Username:      "alice",
+		Password:      secret,
+		EnableUDP:     true,
+		DNSMode:       "proxy_tcp",
+		DNSUpstream:   "1.1.1.1:53",
+		BlockLAN:      true,
+		ResetOnSwitch: true,
+		SocketPath:    sockPath,
+		DataRoot:      dataRoot,
+	}, func(line string) {
+		logMu.Lock()
+		logs = append(logs, line)
+		logMu.Unlock()
+	})
+	if err != nil {
+		logMu.Lock()
+		joined := strings.Join(logs, "\n")
+		logMu.Unlock()
+		t.Fatalf("Open(sockPath=%q len=%d): %v (logs=%q)", sockPath, len(sockPath), err, joined)
+	}
+	defer b.Close()
+
+	if _, err := os.Stat(sockPath); err != nil {
+		t.Fatalf("socket missing after Open: %v", err)
+	}
+	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := b.WaitConnected(waitCtx); err != nil {
+		t.Fatalf("WaitConnected: %v", err)
+	}
+
+	// Hot-switch to mock HTTP CONNECT proxy.
+	if err := b.UpdateProxy(Config{
+		Protocol:      "http",
+		Host:          "127.0.0.1",
+		Port:          httpPort,
+		EnableUDP:     false,
+		DNSMode:       "proxy_tcp",
+		DNSUpstream:   "1.1.1.1:53",
+		BlockLAN:      true,
+		ResetOnSwitch: true,
+	}); err != nil {
+		t.Fatalf("UpdateProxy: %v", err)
+	}
+
+	// Give stdin-monitor a moment to publish the watch update.
+	time.Sleep(100 * time.Millisecond)
+
+	conn, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatalf("dial unix socket: %v", err)
+	}
+	syn := buildSynEthernetFrame()
+	pkt := make([]byte, 4+len(syn))
+	binary.BigEndian.PutUint32(pkt[:4], uint32(len(syn)))
+	copy(pkt[4:], syn)
+	if _, err := conn.Write(pkt); err != nil {
+		_ = conn.Close()
+		t.Fatalf("write length-prefixed SYN: %v", err)
+	}
+
+	select {
+	case req := <-reqCh:
+		if !strings.HasPrefix(req, "CONNECT 93.184.216.34:80 HTTP/1.1") {
+			t.Fatalf("unexpected CONNECT request: %q", req)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for hot-switched HTTP CONNECT traffic")
+	}
+	_ = conn.Close()
+
+	b.Close()
+	if _, err := os.Stat(sockPath); !os.IsNotExist(err) {
+		t.Fatalf("expected socket to be removed after Close, stat err=%v", err)
+	}
+
+	logMu.Lock()
+	joined := strings.Join(logs, "\n")
+	logMu.Unlock()
+	if strings.Contains(joined, secret) {
+		t.Fatalf("secret leaked into logs: %s", joined)
+	}
+}

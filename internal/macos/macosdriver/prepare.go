@@ -393,6 +393,9 @@ func startBaseArgs(extraArgs string, managedByDesktop bool, active map[string]bo
 	if managedByDesktop || (active != nil && !active[builtin.IDNpcapBridge]) {
 		s = reims.StripPacketBridgeArgs(s)
 	}
+	if managedByDesktop || (active != nil && !active[builtin.IDProxyBridge]) {
+		s = reims.StripProxyBridgeArgs(s)
+	}
 	s = reims.StripGuestToolsNetworkArgs(s)
 	s = reims.StripOfflineHelperArgs(s)
 	s = reims.StripProvisionArgs(s)

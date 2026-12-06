@@ -110,11 +110,11 @@ func RemoveNetworkRecord(dir string) error {
 // 用户在 extra_args 手写的自定义主网络始终识别为 custom；采用账本贡献参数后，关机态未写入 extra_args 也能按意图识别为 bridge。
 func EffectiveNetworkMode(networkEnabled bool, extraArgs string, record NetworkRecord) string {
 	rawMode := NetworkMode(networkEnabled, extraArgs)
-	if rawMode == "custom" || rawMode == "bridge" {
+	if rawMode == "custom" || rawMode == "bridge" || rawMode == "proxy" {
 		return rawMode
 	}
-	if !record.Corrupt && record.Mode == "bridge" && !networkEnabled {
-		return "bridge"
+	if !record.Corrupt && (record.Mode == "bridge" || record.Mode == "proxy") && !networkEnabled {
+		return record.Mode
 	}
 	return rawMode
 }

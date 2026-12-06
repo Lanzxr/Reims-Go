@@ -354,7 +354,7 @@ func (a *App) finishMacOSInstall(name string) error {
 	setOpts := reims.SetOpts{Name: name}
 	needSet := false
 	upgradedNVMe := false
-	if !d.Network && d.NetworkMode != "bridge" && d.NetworkMode != "custom" {
+	if !d.Network && d.NetworkMode != "bridge" && d.NetworkMode != "proxy" && d.NetworkMode != "custom" {
 		on := true
 		setOpts.Network = &on
 		needSet = true

@@ -52,6 +52,17 @@ func (a *App) registerGuestToolsConfig(srv *guesttools.Server, vmDir string, cfg
 	return nil
 }
 
+func (a *App) managedModeNeedsGuestToolsNet(mode string) bool {
+	switch mode {
+	case "bridge":
+		return a.npcapPluginEnabled()
+	case "proxy":
+		return a.proxyPluginEnabled()
+	default:
+		return false
+	}
+}
+
 func (a *App) loadAndRegisterGuestTools(srv *guesttools.Server, port int, vmDir, name string, epoch uint64, networkMode ...string) (guesttools.VMConfig, error) {
 	unlock := a.lockGuestToolsVM(name)
 	defer unlock()
@@ -63,7 +74,7 @@ func (a *App) loadAndRegisterGuestTools(srv *guesttools.Server, port int, vmDir,
 	}
 	cfg, err := guesttools.LoadOrCreateVMConfig(vmDir, name, a.vmSharedDir(name), port)
 	if err == nil && len(networkMode) > 0 {
-		if networkMode[0] == "bridge" && a.npcapPluginEnabled() {
+		if a.managedModeNeedsGuestToolsNet(networkMode[0]) {
 			previousOut, previousIn := cfg.ManagementOutPort, cfg.ManagementInPort
 			previousOutSock, previousInSock := cfg.ManagementOutSock, cfg.ManagementInSock
 			if !reims.HasSuspendState(vmDir) {
@@ -285,7 +296,7 @@ func (a *App) registerSavedGuestToolsConfig(srv *guesttools.Server, port int, na
 	}
 	cfg.VMName = name
 	hasMgmt := (cfg.ManagementOutSock != "" && cfg.ManagementInSock != "") || (cfg.ManagementOutPort > 0 && cfg.ManagementInPort > 0)
-	if len(networkMode) > 0 && networkMode[0] == "bridge" && hasMgmt && a.npcapPluginEnabled() {
+	if len(networkMode) > 0 && a.managedModeNeedsGuestToolsNet(networkMode[0]) && hasMgmt {
 		cfg.VMDir = vmDir
 		cfg.QEMUPath = a.activeQemuPath()
 		if _, err := srv.EnsureManagementNetwork(cfg); err != nil {

@@ -9,6 +9,8 @@ func TestRequireUnixNetworkTransports(t *testing.T) {
 	}{
 		{"none", "-cpu host", true},
 		{"unix", "-netdev stream,id=reimsbridge0,server=off,addr.type=unix,addr.path=bridge.sock -chardev socket,id=reimstools-out,path=out.sock -chardev socket,id=reimstools-in,path=in.sock", true},
+		{"unix proxy", "-netdev stream,id=reimsproxy0,server=off,addr.type=unix,addr.path=proxy.sock -chardev socket,id=reimstools-out,path=out.sock -chardev socket,id=reimstools-in,path=in.sock", true},
+		{"proxy TCP", "-netdev stream,id=reimsproxy0,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port=12345", false},
 		{"path contains field names", "-chardev 'socket,id=reimstools-out,path=host=abc-port=123.sock'", true},
 		{"unrelated TCP", "-chardev socket,id=user-channel,host=127.0.0.1,port=12345", true},
 		{"main TCP", "-netdev stream,id=reimsbridge0,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port=12345", false},

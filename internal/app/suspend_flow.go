@@ -60,6 +60,7 @@ func (a *App) SuspendVM(driverID, name string) error {
 		a.cancelRebootWatcherKey(key)
 		stopVMMonitor(ref.Name)
 		a.stopPacketBridge(ref.Name)
+		a.stopProxyBridge(ref.Name)
 	}
 	if gt != nil {
 		gt.UnregisterVM(key)

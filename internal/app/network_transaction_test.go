@@ -2,9 +2,14 @@ package app
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/Nwflower/reims-go/internal/config"
+	"github.com/Nwflower/reims-go/internal/driver"
+	"github.com/Nwflower/reims-go/internal/guesttools"
 	"github.com/Nwflower/reims-go/internal/i18n"
 	"github.com/Nwflower/reims-go/internal/plugin"
 	"github.com/Nwflower/reims-go/internal/plugin/builtin"
@@ -114,6 +119,9 @@ func TestClearManagedNetworkLedgerPreservesOtherFragments(t *testing.T) {
 			builtin.IDNpcapBridge: {
 				{PluginID: builtin.IDNpcapBridge, Key: "npcap-bridge", Tokens: []string{"-netdev", "stream,id=reimsbridge0"}},
 			},
+			builtin.IDProxyBridge: {
+				{PluginID: builtin.IDProxyBridge, Key: "bridge-proxy-network", Tokens: []string{"-netdev", "stream,id=reimsproxy0"}},
+			},
 			builtin.IDGuestTools: {
 				{PluginID: builtin.IDGuestTools, Key: "guest-tools-network", Tokens: []string{"-netdev", "user,id=reimstools-net"}},
 				{PluginID: builtin.IDGuestTools, Key: "reimstools", Tokens: []string{"-drive", "id=reimstools"}},
@@ -135,6 +143,9 @@ func TestClearManagedNetworkLedgerPreservesOtherFragments(t *testing.T) {
 	if _, ok := after.Owners[builtin.IDNpcapBridge]; ok {
 		t.Fatal("expected npcap-bridge owner removed from ledger")
 	}
+	if _, ok := after.Owners[builtin.IDProxyBridge]; ok {
+		t.Fatal("expected proxy-bridge owner removed from ledger")
+	}
 	gt := after.Owners[builtin.IDGuestTools]
 	if len(gt) != 1 || gt[0].Key != "reimstools" {
 		t.Fatalf("guest-tools fragments = %+v, want only reimstools", gt)
@@ -153,5 +164,70 @@ func TestSameSocketPathNormalizesSlashesAndCase(t *testing.T) {
 	}
 	if !sameSocketPath("", "") || sameSocketPath("", `E:\a.sock`) {
 		t.Fatal("empty socket path comparison mismatch")
+	}
+}
+
+func TestProxyConfigInheritanceAndHostDNSConflict(t *testing.T) {
+	root := t.TempDir()
+	mgr, _, err := builtin.BootstrapKernel(builtin.KernelBootstrapOptions{
+		DataRoot:   root,
+		DataRootFn: func() string { return root },
+	})
+	if err != nil {
+		t.Fatalf("BootstrapKernel: %v", err)
+	}
+	defer mgr.Close()
+
+	// Global defaults + encrypted password.
+	if err := mgr.SetSettings(builtin.IDProxyBridge, "", map[string]any{
+		"protocol":    "http",
+		"proxy_host":  "127.0.0.1",
+		"proxy_port":  7890,
+		"username":    "global-user",
+		"password":    "global-secret",
+		"dns_mode":    "fake_ip",
+		"block_lan":   false,
+		"enable_udp":  false,
+	}); err != nil {
+		t.Fatalf("SetSettings global: %v", err)
+	}
+
+	// Per-VM override of port while inheriting global password & protocol.
+	vmKey := vmKeyForDriver(driver.BuiltinReimsMacOSDriverID, "vm1")
+	if err := mgr.SetSettings(builtin.IDProxyBridge, vmKey, map[string]any{
+		"proxy_port": 10808,
+	}); err != nil {
+		t.Fatalf("SetSettings vm1: %v", err)
+	}
+
+	a := &App{
+		cfg:       &config.Config{DataRoot: root},
+		pluginMgr: mgr,
+	}
+	cfg, err := a.proxyBridgeConfigForVM("vm1", "", "", "proxy.sock")
+	if err != nil {
+		t.Fatalf("proxyBridgeConfigForVM: %v", err)
+	}
+	if cfg.Protocol != "http" || cfg.Host != "127.0.0.1" || cfg.Port != 10808 ||
+		cfg.Username != "global-user" || cfg.Password != "global-secret" ||
+		cfg.DNSMode != "fake_ip" || cfg.BlockLAN {
+		t.Fatalf("unexpected merged proxy config: %+v", cfg)
+	}
+
+	// HostDNS conflict detection blocks proxy mode until disabled.
+	vmDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(vmDir, "vm.toml"), []byte("[network]\nenabled = false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.checkProxyHostDNSConflict(vmDir); err != nil {
+		t.Fatalf("expected no HostDNS conflict initially, got %v", err)
+	}
+	if err := guesttools.SaveVMConfig(vmDir, guesttools.VMConfig{VMName: "vm1", Token: strings.Repeat("a", 32), HostDNSEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	err = a.checkProxyHostDNSConflict(vmDir)
+	var coded *i18n.CodedError
+	if !errors.As(err, &coded) || coded.Code != "E_NETWORK_PROXY_HOST_DNS_CONFLICT" {
+		t.Fatalf("expected E_NETWORK_PROXY_HOST_DNS_CONFLICT, got %v", err)
 	}
 }

@@ -111,6 +111,7 @@ func (p *vmPoller) tick(ctx context.Context) {
 
 	for _, name := range change.stoppedBridges {
 		a.stopPacketBridge(name)
+		a.stopProxyBridge(name)
 		if gt != nil {
 			gt.StopManagementNetwork(name)
 		}
@@ -237,6 +238,7 @@ func (a *App) forgetVM(key string) {
 	ref, parsed := driver.ParseVMRef(key)
 	if parsed && ref.DriverID == driver.BuiltinReimsMacOSDriverID {
 		a.stopPacketBridge(name)
+		a.stopProxyBridge(name)
 	}
 	a.forgetComputerUseOwnedVM(key)
 	// A disabled driver's VMs may leave the list without being deleted.

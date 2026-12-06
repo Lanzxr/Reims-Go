@@ -24,9 +24,9 @@ func TestExplicitCurrentDataRootCanHandoff(t *testing.T) {
 }
 
 func TestDirectBridgeStartAndResumeAreRejected(t *testing.T) {
-	for _, mode := range []string{"bridge", "nat", "off"} {
+	for _, mode := range []string{"bridge", "proxy", "nat", "off"} {
 		err := requireDirectNetwork(driver.VMInfo{DriverID: driver.BuiltinReimsMacOSDriverID, DriverData: map[string]any{"network_mode": mode}})
-		if (err != nil) != (mode == "bridge") {
+		if (err != nil) != (mode == "bridge" || mode == "proxy") {
 			t.Errorf("直接启动 %s: %v", mode, err)
 		}
 	}

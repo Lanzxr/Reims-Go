@@ -122,7 +122,7 @@ func shouldEnableNetworkAfterInstall(det reims.VMDetail) bool {
 	}
 	rec, _ := reims.ReadNetworkRecord(det.Directory)
 	mode := reims.EffectiveNetworkMode(det.Network, det.ExtraArgs, rec)
-	return mode != "bridge" && mode != "custom"
+	return mode != "bridge" && mode != "proxy" && mode != "custom"
 }
 
 func (d *ReimsMacOSDriver) replayGuestLang(ctx context.Context, vmDir string) error {

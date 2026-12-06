@@ -19,6 +19,7 @@
   "network.log.proxy_restore_failed": "代理网桥恢复失败：",
   "network.log.proxy_config_invalid": "代理配置无效或不完整，继续沿用当前生效的代理配置",
   "network.log.proxy_hotswitch_failed": "代理网桥运行中热切换失败：",
+  "network.log.proxy_hotswitch_queued": "代理网桥正在重启，已暂存新上游代理 {protocol} {endpoint}，将在恢复后自动应用",
   "network.log.proxy_hotswitched": "已热切换运行中上游代理为 {protocol} {endpoint}",
   "network.log.management_restore_failed": "Guest Tools 管理通道恢复失败：",
   "network.log.management_prepare_failed": "Guest Tools 管理通道准备失败：",

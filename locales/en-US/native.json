@@ -19,6 +19,7 @@
   "network.log.proxy_restore_failed": "Proxy bridge recovery failed:",
   "network.log.proxy_config_invalid": "Proxy settings are incomplete or invalid; keeping previous active proxy configuration",
   "network.log.proxy_hotswitch_failed": "Proxy bridge live switch failed:",
+  "network.log.proxy_hotswitch_queued": "Proxy bridge is restarting; queued {protocol} {endpoint} to apply after recovery",
   "network.log.proxy_hotswitched": "Switched live proxy upstream to {protocol} {endpoint}",
   "network.log.management_restore_failed": "Guest Tools management channel recovery failed:",
   "network.log.management_prepare_failed": "Guest Tools management channel preparation failed:",

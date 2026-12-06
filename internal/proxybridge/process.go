@@ -220,10 +220,14 @@ func (b *Bridge) UpdateProxy(next Config) error {
 
 	if err := writeLineWithTimeout(b.ctx, stdin, line, hotSwitchTimeout); err != nil {
 		b.mu.Lock()
-		if !b.closed && !errors.Is(err, net.ErrClosed) {
+		queued := !b.closed && !errors.Is(err, net.ErrClosed)
+		if queued {
 			b.queuePendingLocked(validated)
 		}
 		b.mu.Unlock()
+		if queued {
+			return networkmsg.Error("proxy_hotswitch", errors.Join(ErrUpdateQueued, err))
+		}
 		return err
 	}
 

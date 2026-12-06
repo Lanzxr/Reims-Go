@@ -301,8 +301,8 @@ func TestUpdateProxyFailurePreservesConfigAndUnblocksHungPipe(t *testing.T) {
 	close(b.doneCh)
 
 	err := b.UpdateProxy(Config{Protocol: "http", Host: "127.0.0.1", Port: 7890})
-	if err == nil {
-		t.Fatal("expected UpdateProxy error on broken pipe")
+	if !errors.Is(err, ErrUpdateQueued) {
+		t.Fatalf("expected ErrUpdateQueued when broken pipe queues update, got: %v", err)
 	}
 	if got := b.Config(); got.Protocol != "socks5" || got.Port != 1080 {
 		t.Fatalf("b.cfg mutated on failed UpdateProxy: %+v", got)

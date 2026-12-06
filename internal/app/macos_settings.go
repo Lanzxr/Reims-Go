@@ -954,6 +954,10 @@ func (a *App) syncProxyBridges(changedVMKey string) {
 			continue
 		}
 		if err := b.UpdateProxy(next); err != nil {
+			if errors.Is(err, proxybridge.ErrUpdateQueued) {
+				a.emitVMLog(name, networkmsg.Text(a.locale(), "log.proxy_hotswitch_queued", "protocol", strings.ToUpper(next.Protocol), "endpoint", fmt.Sprintf("%s:%d", next.Host, next.Port)))
+				continue
+			}
 			a.emitVMLog(name, networkmsg.Text(a.locale(), "log.proxy_hotswitch_failed")+" "+networkmsg.Localize(err, a.locale()).Error())
 			continue
 		}

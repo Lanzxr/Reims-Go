@@ -796,13 +796,14 @@ export const SettingsModal: React.FC<Props> = ({ locale, detail, driverID, stats
       <DriveShareSection locale={locale} detail={detail} state={drives} toolsVersion={toolsVersion} />
       <SharedFolderSection locale={locale} detail={detail} state={folders} toolsVersion={toolsVersion} />
       <VMNetworkSettings name={detail.name} locale={locale} running={running} disabled={busy} stagedDirty={changed.length > 0} onBusy={setBusy} onSaved={onSaved} />
+      {detail.network_mode === 'proxy' && <VMPluginGroup locale={locale} group="network" state={plugins} />}
       <SetGroup>
         <SetRow
           {...rowProps('ssh_port')}
           title={tr('sshForward')}
           desc={sshOn ? <code className="inline-code">{sshCommand(form.ssh_port ?? 0)}</code> : tr('sshOffDesc')}
           disabled={!form.network}
-          reason={tr(detail.network_mode === 'bridge' ? 'sshNeedsNAT' : 'sshNeedsNetwork')}
+          reason={tr(detail.network_mode === 'bridge' || detail.network_mode === 'proxy' ? 'sshNeedsNAT' : 'sshNeedsNetwork')}
           control={
             <div className="hstack">
               {sshOn && (

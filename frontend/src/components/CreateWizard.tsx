@@ -162,8 +162,8 @@ export const CreateWizard: React.FC<Props> = ({ locale, host, drivers, fixedMode
 	const networkMode = opts.network_mode ?? (opts.network ? 'nat' : 'off')
 	const [networkAdapters, setNetworkAdapters] = useState<VMNetworkSettings['adapters'] | null>(null)
 	const [networkError, setNetworkError] = useState<ParsedAppError | null>(null)
-  const { plan: networkPlan, planning: networkPlanning, planError: networkPlanError } = useNetworkPlan(opts.name.trim(), networkMode, opts.uplink_guid ?? '', legacyDriver && step >= 4 && networkMode === 'bridge', `${dependencyRefresh}:${locale}`)
-  const networkBlocked = networkMode === 'bridge' && (networkPlanning || !!networkPlanError || !networkPlan || !opts.uplink_guid)
+  const { plan: networkPlan, planning: networkPlanning, planError: networkPlanError } = useNetworkPlan(opts.name.trim(), networkMode, opts.uplink_guid ?? '', legacyDriver && step >= 4 && (networkMode === 'bridge' || networkMode === 'proxy'), `${dependencyRefresh}:${locale}`)
+  const networkBlocked = (networkMode === 'bridge' && (networkPlanning || !!networkPlanError || !networkPlan || !opts.uplink_guid)) || (networkMode === 'proxy' && (networkPlanning || !!networkPlanError || !networkPlan))
 	useEffect(() => {
 		if (!legacyDriver || step !== 4 || networkMode !== 'bridge') return
 		let active = true
@@ -763,7 +763,7 @@ export const CreateWizard: React.FC<Props> = ({ locale, host, drivers, fixedMode
               <SetRow
                 title={tr('networkTitle')}
                 desc={opts.source_mode === 'offline' && networkMode === 'off' ? tr('networkOfflineHint') : tr('bridgeModeDesc')}
-                control={<Segmented label={tr('networkTitle')} value={networkMode} onChange={(mode) => { setNetworkTouched(true); set({ network_mode: mode, network: mode !== 'off', ssh_port: mode === 'nat' ? opts.ssh_port : 0 }) }} options={[{ value: 'off', label: tr('off') }, { value: 'nat', label: tr('networkNAT') }, { value: 'bridge', label: tr('networkBridge') }]} />}
+                control={<Segmented label={tr('networkTitle')} value={networkMode} wide onChange={(mode) => { setNetworkTouched(true); set({ network_mode: mode, network: mode !== 'off', ssh_port: mode === 'nat' ? opts.ssh_port : 0 }) }} options={[{ value: 'off', label: tr('off') }, { value: 'nat', label: tr('networkNAT') }, { value: 'bridge', label: tr('networkBridge') }, { value: 'proxy', label: tr('networkProxy') }]} />}
               />
 				{networkMode === 'bridge' && <SetRow title={tr('bridgeUplink')} desc={tr('bridgeUplinkHint')} block={<div className="bridge-adapters" role="radiogroup" aria-label={tr('bridgeUplink')}>
 					<NetworkErrorNotice error={networkError} locale={locale} />
@@ -776,11 +776,20 @@ export const CreateWizard: React.FC<Props> = ({ locale, host, drivers, fixedMode
                 {networkPlanning && <div className="srow-desc" role="status">{tr('bridgePlanPending')}</div>}
                 <NetworkErrorNotice error={networkPlanError} locale={locale} />
               </>}
+              {networkMode === 'proxy' && <>
+                <SetRow title={tr('proxyGatewayTitle')} desc={tr('proxyModeHint')} />
+                {(networkPlanning || networkPlanError) && (
+                  <div className="srow">
+                    {networkPlanning && <div className="srow-desc" role="status">{tr('proxyPlanPending')}</div>}
+                    <NetworkErrorNotice error={networkPlanError} locale={locale} />
+                  </div>
+                )}
+              </>}
               <SetRow
                 title={tr('sshForward')}
                 desc={(opts.ssh_port ?? 0) > 0 ? <code className="inline-code">{sshCommand(opts.ssh_port ?? 0)}</code> : tr('sshOffDesc')}
                 disabled={networkMode !== 'nat'}
-                reason={tr(networkMode === 'bridge' ? 'sshNeedsNAT' : 'sshNeedsNetwork')}
+                reason={tr(networkMode === 'bridge' || networkMode === 'proxy' ? 'sshNeedsNAT' : 'sshNeedsNetwork')}
                 control={
                   <div className="hstack">
                     {(opts.ssh_port ?? 0) > 0 && (
@@ -987,7 +996,7 @@ const Review: React.FC<ReviewProps> = ({ locale, host, opts, captureSupported, i
       rows: [
         ...graphicsRows,
         { label: tr('fieldAudio'), value: onOff(opts.audio) },
-        { label: tr('fieldNetwork'), value: opts.network_mode === 'bridge' ? `${tr('networkBridge')} · ${networkUplink ?? tr('bridgeUplink')}` : tr((opts.network_mode ?? (opts.network ? 'nat' : 'off')) === 'off' ? 'off' : 'networkNAT') },
+        { label: tr('fieldNetwork'), value: opts.network_mode === 'bridge' ? `${tr('networkBridge')} · ${networkUplink ?? tr('bridgeUplink')}` : opts.network_mode === 'proxy' ? tr('networkProxy') : tr((opts.network_mode ?? (opts.network ? 'nat' : 'off')) === 'off' ? 'off' : 'networkNAT') },
         ...(captureSupported ? [{ label: tr('captureInput'), value: onOff(opts.capture) }] : []),
         { label: tr('summarySSH'), value: opts.ssh_port ? tr('summarySSHPort', { n: opts.ssh_port }) : tr('off') },
         { label: tr('summaryLogs'), value: onOff(opts.logs) },
@@ -1144,7 +1153,7 @@ const Review: React.FC<ReviewProps> = ({ locale, host, opts, captureSupported, i
         <summary><ChevronRight size={14} />{tr('commandToggle')}</summary>
         <div className="review-cmd-body">
           <span className="hint">{tr('commandToggleHint')}</span>
-          {opts.network_mode === 'bridge' && <span className="hint">{tr('bridgeCreateCommandHint')}</span>}
+          {(opts.network_mode === 'bridge' || opts.network_mode === 'proxy') && <span className="hint">{tr(opts.network_mode === 'proxy' ? 'proxyCreateCommandHint' : 'bridgeCreateCommandHint')}</span>}
           <div className="review-cmd-box">
             <div className="code">{command || '…'}</div>
             <IconButton

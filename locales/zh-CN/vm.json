@@ -1,8 +1,11 @@
 {
   "bridgeCreateCommandHint": "此命令创建基础配置；桥接由管理器随后应用，单独运行命令不会配置宿主出口",
+  "proxyCreateCommandHint": "此命令创建基础配置；独占代理网络由管理器随后应用，单独运行命令不会启动代理网桥",
   "netBridge": "桥接网络",
+  "netProxy": "代理隔离",
   "netCustom": "自定义网络",
   "specNetBridgeTip": "通过 Npcap 使用所选出口接入局域网，地址由局域网分配",
+  "specNetProxyTip": "全部出站流量经 reims-proxy-bridge 独占走已配置的 SOCKS5/HTTP 代理并启用断网锁",
   "showWindow": "显示窗口",
   "enterFullscreen": "进入全屏",
   "exitFullscreen": "退出全屏",

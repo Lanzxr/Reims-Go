@@ -1,8 +1,11 @@
 {
   "bridgeCreateCommandHint": "This command creates the base configuration; the manager applies bridging afterward. Running this command alone does not configure the host uplink.",
+  "proxyCreateCommandHint": "This command creates the base configuration; the manager applies proxy isolation afterward. Running this command alone does not start the proxy bridge.",
   "netBridge": "Bridged network",
+  "netProxy": "Proxy isolated",
   "netCustom": "Custom network",
   "specNetBridgeTip": "Joins the LAN through Npcap on the selected uplink; the LAN supplies its address",
+  "specNetProxyTip": "All VM traffic is isolated via reims-proxy-bridge through your configured SOCKS5/HTTP proxy",
   "showWindow": "Show window",
   "enterFullscreen": "Enter full screen",
   "exitFullscreen": "Exit full screen",

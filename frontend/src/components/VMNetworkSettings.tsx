@@ -10,7 +10,7 @@ import { Button } from '../ui/controls'
 import { Segmented, SetGroup, SetRow, SetValue } from '../ui/settings'
 import { api } from '../wails'
 
-type Mode = 'off' | 'nat' | 'bridge'
+type Mode = 'off' | 'nat' | 'bridge' | 'proxy'
 
 export function VMNetworkSettings({ name, locale, running, disabled, stagedDirty, onBusy, onSaved }: {
   name: string
@@ -79,12 +79,14 @@ export function VMNetworkSettings({ name, locale, running, disabled, stagedDirty
   const active = running || !!state?.running
   const canSwitchUplink = state?.mode === 'bridge' && mode === 'bridge' && !state.recovery_pending
   const changed = state && (mode !== state.mode || (mode === 'bridge' && uplink !== state.uplink_guid))
-  const canRepair = state && (state.mode === 'bridge' || state.recovery_pending)
+  const canRepair = state && (state.mode === 'bridge' || state.mode === 'proxy' || state.recovery_pending)
   const adapters = state?.adapters ?? []
   const status = !state ? tr('bridgeLoading')
     : state.mode === 'bridge'
       ? state.ready ? tr('bridgeReady') : tr('bridgeNeedsRepair')
-      : state.mode === 'nat' ? tr('networkNAT') : state.mode === 'off' ? tr('off') : tr('bridgeCustom')
+      : state.mode === 'proxy'
+        ? state.ready ? tr('proxyReady') : tr('proxyNeedsRepair')
+        : state.mode === 'nat' ? tr('networkNAT') : state.mode === 'off' ? tr('off') : tr('bridgeCustom')
 
   return (
     <SetGroup title={tr('catNetwork')} note={tr('bridgeApplyHint')}>
@@ -99,6 +101,7 @@ export function VMNetworkSettings({ name, locale, running, disabled, stagedDirty
             { value: 'off', label: tr('off') },
             { value: 'nat', label: tr('networkNAT') },
             { value: 'bridge', label: tr('networkBridge') },
+            { value: 'proxy', label: tr('networkProxy') },
           ]} />
         }
       />
@@ -128,14 +131,24 @@ export function VMNetworkSettings({ name, locale, running, disabled, stagedDirty
         <SetValue title={tr('bridgeUplink')} value={state.uplink_name} />
       )}
       {mode === 'bridge' && <NpcapDependency plan={plan} locale={locale} disabled={locked || stagedDirty} onBusy={(value) => { setBusy(value); onBusy(value) }} onInstalled={() => setDependencyRefresh((value) => value + 1)} />}
-      {state?.recovery_pending && <div className="notice notice-warn" role="status">{tr('bridgeRecoveryPending')}</div>}
-      {planning && <div className="srow-desc" role="status">{tr('bridgePlanPending')}</div>}
-      <NetworkErrorNotice error={planError} locale={locale} />
-      {state?.notes?.map((note) => <div key={note} className="srow-desc">{note}</div>)}
-      <NetworkErrorNotice error={error} locale={locale} />
+      {mode === 'proxy' && (
+        <SetRow
+          title={tr('proxyGatewayTitle')}
+          desc={tr('proxyModeHint')}
+        />
+      )}
+      {(state?.recovery_pending || planning || planError || (state?.notes?.length ?? 0) > 0 || error) && (
+        <div className="srow">
+          {state?.recovery_pending && <div className="notice notice-warn" role="status">{tr('bridgeRecoveryPending')}</div>}
+          {planning && <div className="srow-desc" role="status">{tr(mode === 'proxy' ? 'proxyPlanPending' : 'bridgePlanPending')}</div>}
+          <NetworkErrorNotice error={planError} locale={locale} />
+          {state?.notes?.map((note) => <div key={note} className="srow-desc">{note}</div>)}
+          <NetworkErrorNotice error={error} locale={locale} />
+        </div>
+      )}
       <SetRow
         title={tr('bridgeApplyTitle')}
-        desc={tr('bridgeIndependentHint')}
+        desc={tr(mode === 'proxy' ? 'proxyIndependentHint' : 'bridgeIndependentHint')}
         control={
           <Button busy={busy} disabled={locked || stagedDirty || planning || !!planError || (active && !canSwitchUplink) || (!changed && !canRepair) || (mode === 'bridge' && !uplink) || state?.mode === 'custom'} onClick={apply}>
             {changed ? tr('bridgeApply') : tr('bridgeRepair')}

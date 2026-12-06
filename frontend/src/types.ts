@@ -196,7 +196,7 @@ export type DiskCache = 'default' | 'writeback' | 'none' | 'unsafe'
 export type SetOpts = reims.SetOpts
 
 export type CreateOpts = Model<reims.CreateOpts> & {
-	 network_mode?: 'off' | 'nat' | 'bridge'
+	 network_mode?: 'off' | 'nat' | 'bridge' | 'proxy'
 	 uplink_guid?: string
   source_mode?: 'offline' | 'apple' | 'installer' | 'disk'
   disk_mode?: 'copy' | 'in-place'

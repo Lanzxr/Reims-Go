@@ -35,22 +35,23 @@ const (
 
 // Config holds validated upstream proxy, DNS strategy, and sidecar paths.
 type Config struct {
-	Protocol      string
-	Host          string
-	Port          int
-	Username      string
-	Password      string
-	EnableUDP     bool
-	DNSMode       string
-	DNSUpstream   string
-	BlockLAN      bool
-	ResetOnSwitch bool
-	GuestMAC      string
-	SocketPath    string
-	VMDir         string
-	QEMUPath      string
-	DataRoot      string
-	Executable    string
+	Protocol             string
+	Host                 string
+	Port                 int
+	Username             string
+	Password             string
+	EnableUDP            bool
+	DNSMode              string
+	DNSUpstream          string
+	BlockLAN             bool
+	ResetOnSwitch        bool
+	GuestMAC             string
+	SocketPath           string
+	VMDir                string
+	QEMUPath             string
+	AllowUnauthenticated bool
+	DataRoot             string
+	Executable           string
 }
 
 type controlPayload struct {

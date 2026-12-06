@@ -76,24 +76,32 @@ type vmNetworkLock struct {
 	refs int
 }
 
-func (a *App) lockVMNetwork(name string) func() {
+func (a *App) lockKeyedVM(locks *sync.Map, mu *sync.Mutex, name string) func() {
 	key := strings.ToLower(strings.TrimSpace(name))
-	a.vmNetworkLocksMu.Lock()
-	entry, _ := a.vmNetworkLocks.LoadOrStore(key, &vmNetworkLock{})
+	mu.Lock()
+	entry, _ := locks.LoadOrStore(key, &vmNetworkLock{})
 	lock := entry.(*vmNetworkLock)
 	// 等待者先取得引用，避免当前持有者退出时把同一 VM 拆成两把锁。
 	lock.refs++
-	a.vmNetworkLocksMu.Unlock()
+	mu.Unlock()
 	lock.mu.Lock()
 	return func() {
 		lock.mu.Unlock()
-		a.vmNetworkLocksMu.Lock()
+		mu.Lock()
 		lock.refs--
 		if lock.refs == 0 {
-			a.vmNetworkLocks.Delete(key)
+			locks.Delete(key)
 		}
-		a.vmNetworkLocksMu.Unlock()
+		mu.Unlock()
 	}
+}
+
+func (a *App) lockVMNetwork(name string) func() {
+	return a.lockKeyedVM(&a.vmNetworkLocks, &a.vmNetworkLocksMu, name)
+}
+
+func (a *App) lockProxyVMBridge(name string) func() {
+	return a.lockKeyedVM(&a.proxyVMLocks, &a.proxyVMLocksMu, name)
 }
 
 func (a *App) tempDir() string {

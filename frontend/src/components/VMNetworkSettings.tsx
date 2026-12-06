@@ -46,7 +46,7 @@ export function VMNetworkSettings({ name, locale, running, disabled, stagedDirty
 
 
   const apply = async () => {
-    if (!state || busy || disabled || stagedDirty || planning || planError || (active && !canSwitchUplink)) return
+    if (!state || busy || disabled || stagedDirty || planning || planError || (active && !canApplyWhileRunning)) return
     setBusy(true)
     onBusy(true)
     setError(null)
@@ -78,6 +78,8 @@ export function VMNetworkSettings({ name, locale, running, disabled, stagedDirty
   const locked = disabled || busy || !state
   const active = running || !!state?.running
   const canSwitchUplink = state?.mode === 'bridge' && mode === 'bridge' && !state.recovery_pending
+  const canRepairRunningProxy = state?.mode === 'proxy' && mode === 'proxy' && !state.recovery_pending
+  const canApplyWhileRunning = canSwitchUplink || canRepairRunningProxy
   const changed = state && (mode !== state.mode || (mode === 'bridge' && uplink !== state.uplink_guid))
   const canRepair = state && (state.mode === 'bridge' || state.mode === 'proxy' || state.recovery_pending)
   const adapters = state?.adapters ?? []
@@ -149,8 +151,9 @@ export function VMNetworkSettings({ name, locale, running, disabled, stagedDirty
       <SetRow
         title={tr('bridgeApplyTitle')}
         desc={tr(mode === 'proxy' ? 'proxyIndependentHint' : 'bridgeIndependentHint')}
+        reason={active && !canApplyWhileRunning && (changed || canRepair) && !stagedDirty ? tr('bridgeStopFirst') : undefined}
         control={
-          <Button busy={busy} disabled={locked || stagedDirty || planning || !!planError || (active && !canSwitchUplink) || (!changed && !canRepair) || (mode === 'bridge' && !uplink) || state?.mode === 'custom'} onClick={apply}>
+          <Button busy={busy} disabled={locked || stagedDirty || planning || !!planError || (active && !canApplyWhileRunning) || (!changed && !canRepair) || (mode === 'bridge' && !uplink) || state?.mode === 'custom'} onClick={apply}>
             {changed ? tr('bridgeApply') : tr('bridgeRepair')}
           </Button>
         }

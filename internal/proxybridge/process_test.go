@@ -179,19 +179,31 @@ func TestOpenHotSwitchAndCloseWithRealBinary(t *testing.T) {
 	var logs []string
 	const secret = "super-secret-password-do-not-log"
 
+	// Fail-closed: Open without VMDir/QEMUPath and without AllowUnauthenticated must fail.
+	if _, err := Open(Config{
+		Protocol:   "socks5",
+		Host:       "127.0.0.1",
+		Port:       1,
+		SocketPath: sockPath,
+		DataRoot:   dataRoot,
+	}, nil); err == nil {
+		t.Fatal("expected Open without VMDir/QEMUPath to fail closed")
+	}
+
 	b, err := Open(Config{
-		Protocol:      "socks5",
-		Host:          "127.0.0.1",
-		Port:          1,
-		Username:      "alice",
-		Password:      secret,
-		EnableUDP:     true,
-		DNSMode:       "proxy_tcp",
-		DNSUpstream:   "1.1.1.1:53",
-		BlockLAN:      true,
-		ResetOnSwitch: true,
-		SocketPath:    sockPath,
-		DataRoot:      dataRoot,
+		Protocol:             "socks5",
+		Host:                 "127.0.0.1",
+		Port:                 1,
+		Username:             "alice",
+		Password:             secret,
+		EnableUDP:            true,
+		DNSMode:              "proxy_tcp",
+		DNSUpstream:          "1.1.1.1:53",
+		BlockLAN:             true,
+		ResetOnSwitch:        true,
+		SocketPath:           sockPath,
+		AllowUnauthenticated: true,
+		DataRoot:             dataRoot,
 	}, func(line string) {
 		logMu.Lock()
 		logs = append(logs, line)
@@ -264,5 +276,113 @@ func TestOpenHotSwitchAndCloseWithRealBinary(t *testing.T) {
 	logMu.Unlock()
 	if strings.Contains(joined, secret) {
 		t.Fatalf("secret leaked into logs: %s", joined)
+	}
+}
+
+func TestUpdateProxyFailurePreservesConfigAndUnblocksHungPipe(t *testing.T) {
+	// 1. Write error on broken pipe must preserve b.cfg.
+	pr, pw := io.Pipe()
+	_ = pr.Close()
+	b := &Bridge{
+		cfg: Config{
+			Protocol:    "socks5",
+			Host:        "127.0.0.1",
+			Port:        1080,
+			DNSMode:     "proxy_tcp",
+			DNSUpstream: "1.1.1.1:53",
+			SocketPath:  "unused.sock",
+		},
+		stdin:  pw,
+		ctx:    context.Background(),
+		cancel: func() {},
+		doneCh: make(chan struct{}),
+	}
+	close(b.doneCh)
+
+	err := b.UpdateProxy(Config{Protocol: "http", Host: "127.0.0.1", Port: 7890})
+	if err == nil {
+		t.Fatal("expected UpdateProxy error on broken pipe")
+	}
+	if got := b.Config(); got.Protocol != "socks5" || got.Port != 1080 {
+		t.Fatalf("b.cfg mutated on failed UpdateProxy: %+v", got)
+	}
+
+	// 2. Wedged pipe must time out without hanging and preserve config cleanly.
+	_, pwHung := io.Pipe()
+	if werr := writeLineWithTimeout(context.Background(), pwHung, []byte("{\"port\":7890}\n"), 40*time.Millisecond); werr == nil {
+		t.Fatal("expected timeout on blocked stdin pipe")
+	}
+}
+
+func TestCloseSkipsUnlinkWhenNewerBridgeOwnsSocket(t *testing.T) {
+	if len(embeddedBridgeGzip) == 0 && strings.TrimSpace(os.Getenv(EnvExecutable)) == "" {
+		t.Skip("embedded reims-proxy-bridge binary not bundled on this platform")
+	}
+	dataRoot := t.TempDir()
+	sockDir, err := os.MkdirTemp("", "pbown*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "p.sock")
+
+	b1, err := Open(Config{
+		Protocol:             "socks5",
+		Host:                 "127.0.0.1",
+		Port:                 1080,
+		SocketPath:           sockPath,
+		AllowUnauthenticated: true,
+		DataRoot:             dataRoot,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Open b1: %v", err)
+	}
+	b2, err := Open(Config{
+		Protocol:             "socks5",
+		Host:                 "127.0.0.1",
+		Port:                 1080,
+		SocketPath:           sockPath,
+		AllowUnauthenticated: true,
+		DataRoot:             dataRoot,
+	}, nil)
+	if err != nil {
+		b1.Close()
+		t.Fatalf("Open b2: %v", err)
+	}
+
+	b1.Close()
+	if _, err := os.Stat(sockPath); err != nil {
+		b2.Close()
+		t.Fatalf("b1.Close deleted newer bridge b2 socket: %v", err)
+	}
+	b2.Close()
+	if _, err := os.Stat(sockPath); !os.IsNotExist(err) {
+		t.Fatalf("b2.Close should unlink owned socket, got err=%v", err)
+	}
+}
+
+func TestOpenCapturesStderrOnRapidChildExit(t *testing.T) {
+	if len(embeddedBridgeGzip) == 0 && strings.TrimSpace(os.Getenv(EnvExecutable)) == "" {
+		t.Skip("embedded reims-proxy-bridge binary not bundled on this platform")
+	}
+	dataRoot := t.TempDir()
+	// >108-byte AF_UNIX path passes Go MkdirAll/Remove and fails inside child bind()
+	// immediately, exercising rapid stderr drain via io.Pipe before cmd.Wait returns.
+	overlongSock := filepath.Join(t.TempDir(), strings.Repeat("x", 160)+".sock")
+
+	b, err := Open(Config{
+		Protocol:             "socks5",
+		Host:                 "127.0.0.1",
+		Port:                 1080,
+		SocketPath:           overlongSock,
+		AllowUnauthenticated: true,
+		DataRoot:             dataRoot,
+	}, nil)
+	if err == nil {
+		b.Close()
+		t.Fatal("expected Open to fail on overlong AF_UNIX socket path")
+	}
+	if !strings.Contains(err.Error(), "bridge exited with error") {
+		t.Fatalf("expected deterministic captured stderr in error, got: %v", err)
 	}
 }

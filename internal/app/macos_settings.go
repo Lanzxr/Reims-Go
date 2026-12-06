@@ -495,7 +495,9 @@ func (a *App) applyVMNetwork(parent context.Context, name, mode, uplink string) 
 	if err != nil {
 		return VMNetworkSettings{}, err
 	}
-	if running && (d.State != "running" || transition != "" || mode != "bridge" || d.NetworkMode != "bridge" || record.Pending || record.Corrupt) {
+	canLiveBridge := running && d.State == "running" && transition == "" && mode == "bridge" && d.NetworkMode == "bridge" && !record.Pending && !record.Corrupt
+	canLiveProxyRepair := running && d.State == "running" && transition == "" && mode == "proxy" && d.NetworkMode == "proxy" && !record.Pending && !record.Corrupt
+	if running && !canLiveBridge && !canLiveProxyRepair {
 		return VMNetworkSettings{}, networkmsg.Error("stop_first", nil)
 	}
 	if record.Corrupt {
@@ -549,7 +551,11 @@ func (a *App) applyVMNetwork(parent context.Context, name, mode, uplink string) 
 		}
 	}
 	if running {
-		if err := a.switchPacketUplink(ctx, c, d, selected, record); err != nil {
+		if canLiveProxyRepair {
+			if err := a.prepareProxyNetwork(ctx, c, d, record, true); err != nil {
+				return VMNetworkSettings{}, err
+			}
+		} else if err := a.switchPacketUplink(ctx, c, d, selected, record); err != nil {
 			return VMNetworkSettings{}, err
 		}
 	} else if err := a.applyPacketNetwork(ctx, c, d, mode, selected, record); err != nil {
@@ -827,6 +833,9 @@ func (a *App) ensureProxyBridge(d reims.VMDetail, mac, socketPath string) (*prox
 	if !a.proxyPluginEnabled() {
 		return nil, networkmsg.Error("proxy_plugin_disabled", nil)
 	}
+	unlockBridge := a.lockProxyVMBridge(d.Name)
+	defer unlockBridge()
+
 	socketPath = normalizeSocketPath(socketPath)
 	cfg, err := a.proxyBridgeConfigForVM(d.Name, d.Directory, mac, socketPath)
 	if err != nil {
@@ -871,18 +880,15 @@ func (a *App) ensureProxyBridge(d reims.VMDetail, mac, socketPath string) (*prox
 	if a.proxyBridges == nil {
 		a.proxyBridges = map[string]*proxybridge.Bridge{}
 	}
-	if raced := a.proxyBridges[d.Name]; raced != nil {
-		a.proxyBridges[d.Name] = bridge
-		a.proxyMu.Unlock()
-		raced.Close()
-		return bridge, nil
-	}
 	a.proxyBridges[d.Name] = bridge
 	a.proxyMu.Unlock()
 	return bridge, nil
 }
 
 func (a *App) stopProxyBridge(name string) {
+	unlockBridge := a.lockProxyVMBridge(name)
+	defer unlockBridge()
+
 	a.proxyMu.Lock()
 	bridge := a.proxyBridges[name]
 	delete(a.proxyBridges, name)

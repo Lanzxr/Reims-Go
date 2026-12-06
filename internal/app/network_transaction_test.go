@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Nwflower/reims-go/internal/config"
@@ -229,5 +230,44 @@ func TestProxyConfigInheritanceAndHostDNSConflict(t *testing.T) {
 	var coded *i18n.CodedError
 	if !errors.As(err, &coded) || coded.Code != "E_NETWORK_PROXY_HOST_DNS_CONFLICT" {
 		t.Fatalf("expected E_NETWORK_PROXY_HOST_DNS_CONFLICT, got %v", err)
+	}
+}
+
+func TestLockProxyVMBridgeSerializesCaseInsensitiveVMAndFreesEntry(t *testing.T) {
+	a := &App{}
+	entered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	secondEntered := make(chan struct{})
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		unlock := a.lockProxyVMBridge("MacOS-VM")
+		close(entered)
+		<-releaseFirst
+		unlock()
+	}()
+	<-entered
+	go func() {
+		defer wg.Done()
+		unlock := a.lockProxyVMBridge("  macos-vm ")
+		close(secondEntered)
+		unlock()
+	}()
+
+	select {
+	case <-secondEntered:
+		t.Fatal("expected lockProxyVMBridge to serialize concurrent operations on same VM")
+	default:
+	}
+
+	close(releaseFirst)
+	wg.Wait()
+
+	remaining := 0
+	a.proxyVMLocks.Range(func(_, _ any) bool { remaining++; return true })
+	if remaining != 0 {
+		t.Fatalf("expected proxyVMLocks refcounted cleanup, got %d remaining entries", remaining)
 	}
 }

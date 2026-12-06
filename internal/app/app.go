@@ -106,6 +106,8 @@ type App struct {
 	proxyMu              sync.Mutex
 	proxyBridges         map[string]*proxybridge.Bridge
 	proxyBridgesStopped  bool
+	proxyVMLocks         sync.Map
+	proxyVMLocksMu       sync.Mutex
 	vmNetworkLocks       sync.Map
 	vmNetworkLocksMu     sync.Mutex
 	ctx                  context.Context

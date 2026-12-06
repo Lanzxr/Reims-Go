@@ -20,6 +20,7 @@ import (
 
 const (
 	startupReadyTimeout = 5 * time.Second
+	hotSwitchTimeout    = 2 * time.Second
 	gracefulExitTimeout = 600 * time.Millisecond
 	maxRestartBackoff   = 5 * time.Second
 )
@@ -57,6 +58,9 @@ func Open(cfg Config, logFn func(string)) (*Bridge, error) {
 	if validated.SocketPath == "" {
 		return nil, networkmsg.Error("proxy_config", errors.New("socket path is required"))
 	}
+	if !validated.AllowUnauthenticated && (validated.VMDir == "" || validated.QEMUPath == "") {
+		return nil, networkmsg.Error("proxy_config", errors.New("vm_dir and qemu_exe are required"))
+	}
 	exe := validated.Executable
 	if exe == "" {
 		exe, err = ResolveExecutable(validated.DataRoot)
@@ -77,8 +81,22 @@ func Open(cfg Config, logFn func(string)) (*Bridge, error) {
 		doneCh: make(chan struct{}),
 	}
 
+	sockKey := normalizeSocketKey(validated.SocketPath)
+	if sockKey != "" {
+		socketOwnerMu.Lock()
+		activeSocketOwners[sockKey] = b
+		socketOwnerMu.Unlock()
+	}
+
 	child, err := b.startChildAndWaitReady(validated)
 	if err != nil {
+		if sockKey != "" {
+			socketOwnerMu.Lock()
+			if activeSocketOwners[sockKey] == b {
+				delete(activeSocketOwners, sockKey)
+			}
+			socketOwnerMu.Unlock()
+		}
 		cancel()
 		close(b.doneCh)
 		return nil, err
@@ -134,17 +152,18 @@ func (b *Bridge) WaitConnected(ctx context.Context) error {
 }
 
 // UpdateProxy hot-switches upstream proxy/DNS settings over stdin without
-// restarting the sidecar or dropping the QEMU AF_UNIX stream.
+// restarting the sidecar or holding b.mu across pipe writes.
 func (b *Bridge) UpdateProxy(next Config) error {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.closed {
+		b.mu.Unlock()
 		return net.ErrClosed
 	}
 	// Preserve immutable runtime paths and guest MAC bound at launch.
 	next.SocketPath = b.cfg.SocketPath
 	next.VMDir = b.cfg.VMDir
 	next.QEMUPath = b.cfg.QEMUPath
+	next.AllowUnauthenticated = b.cfg.AllowUnauthenticated
 	next.DataRoot = b.cfg.DataRoot
 	next.Executable = b.cfg.Executable
 	if next.GuestMAC == "" {
@@ -152,24 +171,75 @@ func (b *Bridge) UpdateProxy(next Config) error {
 	}
 	validated, err := Validate(next)
 	if err != nil {
+		b.mu.Unlock()
 		return err
 	}
 	line, err := marshalControlLine(validated)
 	if err != nil {
+		b.mu.Unlock()
 		return err
 	}
-	b.cfg = validated
-	if b.stdin == nil {
+	stdin := b.stdin
+	if stdin == nil {
+		b.cfg = validated
+		b.mu.Unlock()
 		return nil
 	}
-	if _, err := b.stdin.Write(line); err != nil {
-		return networkmsg.Error("proxy_hotswitch", err)
+	b.mu.Unlock()
+
+	if err := writeLineWithTimeout(b.ctx, stdin, line, hotSwitchTimeout); err != nil {
+		return err
 	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return net.ErrClosed
+	}
+	b.cfg = validated
 	return nil
 }
 
+func writeLineWithTimeout(ctx context.Context, stdin io.WriteCloser, line []byte, timeout time.Duration) error {
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := stdin.Write(line)
+		errCh <- err
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			return networkmsg.Error("proxy_hotswitch", err)
+		}
+		return nil
+	case <-ctx.Done():
+		_ = stdin.Close()
+		return net.ErrClosed
+	case <-timer.C:
+		// Close wedged pipe so wait/supervise can recover without blocking callers.
+		_ = stdin.Close()
+		return networkmsg.Error("proxy_hotswitch", context.DeadlineExceeded)
+	}
+}
+
+var (
+	socketOwnerMu      sync.Mutex
+	activeSocketOwners = map[string]*Bridge{}
+)
+
+func normalizeSocketKey(p string) string {
+	cleaned := filepath.Clean(filepath.FromSlash(strings.TrimSpace(p)))
+	if cleaned == "" || cleaned == "." {
+		return ""
+	}
+	return strings.ToLower(cleaned)
+}
+
 // Close asks reims-proxy-bridge to exit cleanly via stdin EOF, then enforces
-// termination via its Windows Job Object and removes any leftover socket file.
+// termination via its Windows Job Object and removes the socket file only if
+// no newer Bridge instance has claimed the same path.
 func (b *Bridge) Close() {
 	b.closeOnce.Do(func() {
 		b.mu.Lock()
@@ -183,26 +253,49 @@ func (b *Bridge) Close() {
 		}
 		b.cancel()
 		<-b.doneCh
-		if sock != "" {
-			_ = os.Remove(sock)
-		}
+		b.removeOwnedSocket(sock)
 	})
+}
+
+func (b *Bridge) removeOwnedSocket(sock string) {
+	key := normalizeSocketKey(sock)
+	if key == "" {
+		return
+	}
+	socketOwnerMu.Lock()
+	owned := activeSocketOwners[key] == b
+	if owned {
+		delete(activeSocketOwners, key)
+	}
+	socketOwnerMu.Unlock()
+	if owned {
+		_ = os.Remove(sock)
+	}
 }
 
 func (b *Bridge) startChildAndWaitReady(cfg Config) (*childHandle, error) {
 	if err := os.MkdirAll(filepath.Dir(cfg.SocketPath), 0o755); err != nil {
 		return nil, networkmsg.Error("proxy_bridge_start", err)
 	}
-	_ = os.Remove(cfg.SocketPath)
+	if err := os.Remove(cfg.SocketPath); err != nil && !os.IsNotExist(err) {
+		return nil, networkmsg.Error("proxy_bridge_start", err)
+	}
 
 	args := []string{
 		"--listen", cfg.SocketPath,
 		"--wait-initial-control",
 		"--control-stdin",
 		"--exit-on-stdin-eof",
+		"--keep-socket-on-exit",
 	}
-	if cfg.VMDir != "" && cfg.QEMUPath != "" {
-		args = append(args, "--vm-dir", cfg.VMDir, "--qemu-exe", cfg.QEMUPath)
+	if cfg.VMDir != "" {
+		args = append(args, "--vm-dir", cfg.VMDir)
+	}
+	if cfg.QEMUPath != "" {
+		args = append(args, "--qemu-exe", cfg.QEMUPath)
+	}
+	if cfg.AllowUnauthenticated {
+		args = append(args, "--allow-unauthenticated")
 	}
 	line, err := marshalControlLine(cfg)
 	if err != nil {
@@ -216,37 +309,48 @@ func (b *Bridge) startChildAndWaitReady(cfg Config) (*childHandle, error) {
 	if err != nil {
 		return nil, networkmsg.Error("proxy_bridge_start", err)
 	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		_ = stdin.Close()
-		return nil, networkmsg.Error("proxy_bridge_start", err)
-	}
+	// Use io.Pipe for cmd.Stderr so os/exec waits for all stderr writes to finish
+	// before cmd.Wait returns, guaranteeing fatal lines are never truncated.
+	stderrR, stderrW := io.Pipe()
+	cmd.Stderr = stderrW
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
+		_ = stderrW.Close()
+		_ = stderrR.Close()
 		return nil, networkmsg.Error("proxy_bridge_start", err)
 	}
 
 	job, err := assignProcessToJob(cmd)
 	if err != nil {
 		_ = stdin.Close()
+		_ = stderrW.Close()
+		_ = stderrR.Close()
 		return nil, networkmsg.Error("proxy_bridge_start", err)
 	}
 
 	readyCh := make(chan struct{})
 	exitCh := make(chan error, 1)
+	pumpDone := make(chan struct{})
 	var errMu sync.Mutex
 	var lastStderr string
-	go b.pumpStderr(stderr, readyCh, &errMu, &lastStderr)
 	go func() {
-		exitCh <- cmd.Wait()
+		defer close(pumpDone)
+		b.pumpStderr(stderrR, readyCh, &errMu, &lastStderr)
+	}()
+	go func() {
+		waitErr := cmd.Wait()
+		_ = stderrW.Close()
+		exitCh <- waitErr
 	}()
 
 	if _, err := stdin.Write(line); err != nil {
 		gracefulShutdownChild(stdin, job, exitCh)
+		<-pumpDone
 		return nil, networkmsg.Error("proxy_bridge_start", err)
 	}
-	if err := b.waitUntilReady(cfg.SocketPath, readyCh, exitCh, &errMu, &lastStderr); err != nil {
+	if err := b.waitUntilReady(cfg.SocketPath, readyCh, exitCh, pumpDone, &errMu, &lastStderr); err != nil {
 		gracefulShutdownChild(stdin, job, exitCh)
+		<-pumpDone
 		return nil, err
 	}
 	return &childHandle{stdin: stdin, job: job, exitCh: exitCh}, nil
@@ -289,24 +393,23 @@ func (b *Bridge) pumpStderr(stderr io.ReadCloser, readyCh chan struct{}, errMu *
 	}
 }
 
-func (b *Bridge) waitUntilReady(socketPath string, readyCh <-chan struct{}, exitCh <-chan error, errMu *sync.Mutex, lastStderr *string) error {
+func (b *Bridge) waitUntilReady(socketPath string, readyCh <-chan struct{}, exitCh <-chan error, pumpDone <-chan struct{}, errMu *sync.Mutex, lastStderr *string) error {
 	deadline := time.NewTimer(startupReadyTimeout)
 	defer deadline.Stop()
-	poll := time.NewTicker(20 * time.Millisecond)
-	defer poll.Stop()
 
 	for {
-		if _, err := os.Stat(socketPath); err == nil {
-			return nil
-		}
 		select {
 		case <-b.ctx.Done():
 			return net.ErrClosed
 		case <-readyCh:
-			return nil
+			if _, err := os.Stat(socketPath); err == nil {
+				return nil
+			}
+			return networkmsg.Error("proxy_bridge_start", os.ErrNotExist)
 		case exitErr := <-exitCh:
-			// Allow a tiny moment for stderr scanner to drain the fatal line.
-			time.Sleep(15 * time.Millisecond)
+			if pumpDone != nil {
+				<-pumpDone
+			}
 			errMu.Lock()
 			msg := *lastStderr
 			errMu.Unlock()
@@ -316,7 +419,6 @@ func (b *Bridge) waitUntilReady(socketPath string, readyCh <-chan struct{}, exit
 			return networkmsg.Error("proxy_bridge_start", exitErr)
 		case <-deadline.C:
 			return networkmsg.Error("proxy_bridge_start", context.DeadlineExceeded)
-		case <-poll.C:
 		}
 	}
 }

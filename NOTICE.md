@@ -13,6 +13,13 @@ packages, `klauspost/compress`, and `ulikunitz/xz`) under permissive licenses
 (MIT, BSD, ISC, and SIL OFL 1.1); see `go.mod` and `frontend/package.json` for
 the complete dependency list.
 
+On Windows x86-64, Reims-Go also embeds `reims-proxy-bridge` built from source under
+`tools/reims-proxy-bridge/` (`internal/proxybridge/assets/reims-proxy-bridge_windows_amd64.exe.gz`),
+licensed under Apache-2.0 and incorporating Rust crates including `smoltcp` (0BSD),
+`tokio` (MIT), `uds_windows` (MIT OR Apache-2.0), and `windows-sys` (MIT OR Apache-2.0);
+see `tools/reims-proxy-bridge/Cargo.toml` and `tools/reims-proxy-bridge/Cargo.lock`
+for the complete dependency list.
+
 ### go-toml v2
 
 The MIT License (MIT)

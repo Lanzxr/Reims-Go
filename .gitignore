@@ -31,3 +31,6 @@ Thumbs.db
 
 # Local debugging scratch, work orders, run logs, caches, scratch worktrees
 .debug/
+
+# Rust proxy bridge build artifacts
+/tools/reims-proxy-bridge/target/

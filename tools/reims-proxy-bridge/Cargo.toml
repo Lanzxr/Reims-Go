@@ -23,6 +23,8 @@ tokio = { version = "1.54.1", default-features = false, features = [
     "time",
     "macros",
 ] }
+
+[target.'cfg(windows)'.dependencies]
 uds_windows = "1.2.1"
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",

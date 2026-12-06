@@ -240,11 +240,12 @@ impl GuestNetConfig {
     }
 }
 
-/// Optional Windows AF_UNIX peer verification settings aligned with Reims-Go.
+/// Windows AF_UNIX peer verification settings aligned with Reims-Go.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerAuthConfig {
     pub qemu_exe: Option<PathBuf>,
     pub vm_dir: Option<PathBuf>,
+    pub allow_unauthenticated: bool,
     pub pid_timeout_ms: u64,
 }
 
@@ -253,6 +254,7 @@ impl Default for PeerAuthConfig {
         Self {
             qemu_exe: None,
             vm_dir: None,
+            allow_unauthenticated: false,
             pid_timeout_ms: 5_000,
         }
     }
@@ -261,6 +263,10 @@ impl Default for PeerAuthConfig {
 impl PeerAuthConfig {
     pub fn is_enabled(&self) -> bool {
         self.qemu_exe.is_some() || self.vm_dir.is_some()
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.is_enabled() || self.allow_unauthenticated
     }
 }
 
@@ -271,6 +277,7 @@ pub struct BridgeConfig {
     pub control_stdin: bool,
     pub wait_initial_control: bool,
     pub exit_on_stdin_eof: bool,
+    pub keep_socket_on_exit: bool,
     pub max_tcp_connections: usize,
     pub max_udp_sessions: usize,
     pub tcp_idle_timeout_secs: u64,
@@ -286,6 +293,7 @@ impl Default for BridgeConfig {
             control_stdin: false,
             wait_initial_control: false,
             exit_on_stdin_eof: false,
+            keep_socket_on_exit: false,
             max_tcp_connections: 256,
             max_udp_sessions: 64,
             tcp_idle_timeout_secs: 0,
@@ -348,9 +356,11 @@ OPTIONS:
   --tcp-idle-timeout-secs <s> Optional idle TCP socket reap timeout in seconds (default: 0 = off)
   --qemu-exe <path>           Verify connecting peer image path matches QEMU binary
   --vm-dir <path>             Verify connecting peer PID matches <vm-dir>/qemu.pid
+  --allow-unauthenticated     Allow AF_UNIX connections without peer checks (isolated testing only)
   --control-stdin             Read JSON-line ProxyConfig updates from stdin for hot-switching
   --wait-initial-control      Wait for initial JSON config line on stdin before binding socket (implies --control-stdin)
   --exit-on-stdin-eof         Exit cleanly when stdin closes (prevents orphan processes)
+  --keep-socket-on-exit       Do not unlink the listening socket on exit (managed by parent)
   --no-reset-on-switch        Keep existing connections open when proxy config changes
   -h, --help                  Print this help text
 "
@@ -374,6 +384,7 @@ where
                 cfg.control_stdin = true;
             }
             "--exit-on-stdin-eof" => cfg.exit_on_stdin_eof = true,
+            "--keep-socket-on-exit" => cfg.keep_socket_on_exit = true,
             "--no-reset-on-switch" => cfg.proxy.reset_on_switch = false,
             "--listen" => {
                 let val = next_val(&mut iter, &arg)?;
@@ -461,12 +472,19 @@ where
             "--vm-dir" => {
                 cfg.peer_auth.vm_dir = Some(PathBuf::from(next_val(&mut iter, &arg)?));
             }
+            "--allow-unauthenticated" => cfg.peer_auth.allow_unauthenticated = true,
             other => return Err(ConfigError::InvalidFlag(other.to_string())),
         }
     }
 
     if cfg.listen_path.is_none() {
         return Err(ConfigError::MissingValue("--listen".to_string()));
+    }
+    if !cfg.peer_auth.is_configured() {
+        return Err(ConfigError::InvalidValue(
+            "peer authentication requires --qemu-exe/--vm-dir (pass --allow-unauthenticated only for testing)"
+                .into(),
+        ));
     }
 
     Ok(CliAction::Run(cfg))
@@ -740,7 +758,8 @@ mod tests {
 
     #[test]
     fn cli_defaults_use_socks5_and_safe_subnet() {
-        let action = parse_args(["--listen", "bridge.sock"]).expect("parse should succeed");
+        let action =
+            parse_args(["--listen", "bridge.sock", "--allow-unauthenticated"]).expect("parse should succeed");
         let CliAction::Run(cfg) = action else {
             panic!("expected Run");
         };
@@ -749,6 +768,7 @@ mod tests {
         assert_eq!(cfg.proxy.port, 1080);
         assert!(cfg.proxy.udp_forwarding_enabled());
         assert!(cfg.proxy.block_lan);
+        assert!(cfg.peer_auth.allow_unauthenticated);
         assert!(!cfg.exit_on_stdin_eof);
         assert_eq!(cfg.tcp_idle_timeout_secs, 0);
         assert_eq!(cfg.guest_net.gateway_ip, Ipv4Addr::new(10, 77, 0, 1));
@@ -762,6 +782,8 @@ mod tests {
         let action = parse_args([
             "--listen",
             "bridge.sock",
+            "--vm-dir",
+            "vm",
             "--block-lan",
             "false",
             "--tcp-idle-timeout-secs",
@@ -779,6 +801,8 @@ mod tests {
         assert!(cfg.control_stdin);
         assert!(cfg.wait_initial_control);
         assert!(cfg.exit_on_stdin_eof);
+        assert!(!cfg.peer_auth.allow_unauthenticated);
+        assert!(cfg.peer_auth.is_enabled());
     }
 
     #[test]
@@ -786,6 +810,8 @@ mod tests {
         let action = parse_args([
             "--listen",
             "bridge.sock",
+            "--qemu-exe",
+            "qemu-system-x86_64.exe",
             "--protocol",
             "http",
             "--proxy",
@@ -842,8 +868,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_zero_port_and_missing_listen() {
+    fn rejects_zero_port_and_missing_listen_or_peer_auth() {
         assert!(parse_args(["--protocol", "socks5"]).is_err());
-        assert!(parse_args(["--listen", "x.sock", "--proxy", "127.0.0.1:0"]).is_err());
+        assert!(parse_args(["--listen", "x.sock"]).is_err());
+        assert!(parse_args([
+            "--listen",
+            "x.sock",
+            "--allow-unauthenticated",
+            "--proxy",
+            "127.0.0.1:0",
+        ])
+        .is_err());
     }
 }

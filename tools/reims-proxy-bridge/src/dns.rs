@@ -210,11 +210,21 @@ fn read_dns_name(packet: &[u8], start: usize) -> Option<(String, usize)> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DomainCacheEntry {
+    Unique(String),
+    Ambiguous,
+}
+
 /// Bounded FIFO reverse cache mapping resolved IPv4 addresses back to hostnames.
+///
+/// When multiple distinct domains resolve to the same shared IP (common behind CDNs),
+/// the entry becomes `Ambiguous` so callers connect directly by IP rather than
+/// sending the wrong SNI/Host domain through the proxy.
 #[derive(Debug)]
 pub struct DomainCache {
     cap: usize,
-    map: HashMap<Ipv4Addr, String>,
+    map: HashMap<Ipv4Addr, DomainCacheEntry>,
     order: VecDeque<Ipv4Addr>,
 }
 
@@ -232,7 +242,13 @@ impl DomainCache {
             return;
         }
         if let Some(existing) = self.map.get_mut(&ip) {
-            *existing = domain;
+            match existing {
+                DomainCacheEntry::Unique(prev) if prev.eq_ignore_ascii_case(&domain) => {}
+                DomainCacheEntry::Unique(_) => {
+                    *existing = DomainCacheEntry::Ambiguous;
+                }
+                DomainCacheEntry::Ambiguous => {}
+            }
             return;
         }
         while self.order.len() >= self.cap {
@@ -240,12 +256,15 @@ impl DomainCache {
                 self.map.remove(&oldest);
             }
         }
-        self.map.insert(ip, domain);
+        self.map.insert(ip, DomainCacheEntry::Unique(domain));
         self.order.push_back(ip);
     }
 
     pub fn get(&self, ip: Ipv4Addr) -> Option<&str> {
-        self.map.get(&ip).map(String::as_str)
+        match self.map.get(&ip) {
+            Some(DomainCacheEntry::Unique(domain)) => Some(domain.as_str()),
+            _ => None,
+        }
     }
 
     pub fn record_response(&mut self, dns_response: &[u8]) {
@@ -509,6 +528,28 @@ mod tests {
         let resp_aaaa = pool.answer_query(&q_aaaa).unwrap();
         assert_eq!(u16::from_be_bytes([resp_aaaa[6], resp_aaaa[7]]), 0);
         assert_eq!(resp_aaaa[3] & 0x0F, 0);
+    }
+
+    #[test]
+    fn domain_cache_marks_shared_cdn_ips_ambiguous() {
+        let mut cache = DomainCache::new(32);
+        let pool = FakeIpPool::new(32);
+        let cdn_ip = Ipv4Addr::new(104, 16, 1, 2);
+
+        cache.insert(cdn_ip, "alpha.example.com".to_string());
+        cache.insert(cdn_ip, "alpha.example.com".to_string());
+        assert_eq!(cache.get(cdn_ip), Some("alpha.example.com"));
+        assert_eq!(
+            resolve_target(cdn_ip, 443, DnsMode::ProxyTcp, &pool, &cache),
+            TargetAddr::Domain("alpha.example.com".into(), 443)
+        );
+
+        cache.insert(cdn_ip, "beta.example.com".to_string());
+        assert_eq!(cache.get(cdn_ip), None);
+        assert_eq!(
+            resolve_target(cdn_ip, 443, DnsMode::ProxyTcp, &pool, &cache),
+            TargetAddr::Ip(SocketAddr::new(IpAddr::V4(cdn_ip), 443))
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

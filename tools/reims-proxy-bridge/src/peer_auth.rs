@@ -1,9 +1,12 @@
 use crate::config::PeerAuthConfig;
 use std::fmt;
 use std::fs;
+#[cfg(not(windows))]
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use uds_windows::UnixStream;
 
 /// WinSock ioctl code matching Reims-Go `packetbridge/peer_windows.go`.
@@ -11,6 +14,7 @@ pub const SIO_AF_UNIX_GETPEERPID: u32 = 0x5800_0100;
 
 #[derive(Debug)]
 pub enum PeerAuthError {
+    Unconfigured,
     Io(String),
     PeerExited,
     ExecutableMismatch { expected: String, actual: String },
@@ -21,6 +25,9 @@ pub enum PeerAuthError {
 impl fmt::Display for PeerAuthError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Unconfigured => {
+                f.write_str("peer authentication requires --qemu-exe or --vm-dir")
+            }
             Self::Io(msg) => f.write_str(msg),
             Self::PeerExited => f.write_str("connecting peer process already exited"),
             Self::ExecutableMismatch { expected, actual } => write!(
@@ -39,8 +46,8 @@ impl std::error::Error for PeerAuthError {}
 
 /// Verify the connecting `AF_UNIX` client belongs to the expected QEMU instance.
 ///
-/// When both `qemu_exe` and `vm_dir` are `None`, verification is skipped cleanly so
-/// local prototype testing without QEMU stays simple.
+/// Fails closed when neither `qemu_exe` nor `vm_dir` is set unless
+/// `allow_unauthenticated` is explicitly enabled for isolated tests.
 #[cfg(windows)]
 pub fn authorize_qemu_peer(
     stream: &UnixStream,
@@ -57,7 +64,11 @@ pub fn authorize_qemu_peer(
     };
 
     if !cfg.is_enabled() {
-        return Ok(());
+        return if cfg.allow_unauthenticated {
+            Ok(())
+        } else {
+            Err(PeerAuthError::Unconfigured)
+        };
     }
 
     struct OwnedHandle(HANDLE);
@@ -168,11 +179,26 @@ pub fn authorize_qemu_peer(
     cfg: &PeerAuthConfig,
 ) -> Result<(), PeerAuthError> {
     if !cfg.is_enabled() {
-        return Ok(());
+        return if cfg.allow_unauthenticated {
+            Ok(())
+        } else {
+            Err(PeerAuthError::Unconfigured)
+        };
     }
     Err(PeerAuthError::Io(
         "Windows AF_UNIX peer verification is only supported on Windows".to_string(),
     ))
+}
+
+/// Non-blocking wrapper around `authorize_qemu_peer` so `current_thread` Tokio
+/// loops never stall while waiting for `qemu.pid` creation.
+pub async fn authorize_qemu_peer_async(
+    stream: UnixStream,
+    cfg: PeerAuthConfig,
+) -> Result<UnixStream, PeerAuthError> {
+    tokio::task::spawn_blocking(move || authorize_qemu_peer(&stream, &cfg).map(|()| stream))
+        .await
+        .map_err(|err| PeerAuthError::Io(format!("peer auth task join error: {err}")))?
 }
 
 fn read_expected_qemu_pid<F>(
@@ -232,13 +258,23 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn skipped_when_unconfigured() {
+    fn fail_closed_when_unconfigured_unless_explicitly_allowed() {
         let (a, _b) = UnixStream::pair().expect("UnixStream::pair");
         let cfg = PeerAuthConfig::default();
         assert!(!cfg.is_enabled());
-        authorize_qemu_peer(&a, &cfg).expect("disabled peer auth succeeds");
+        assert!(matches!(
+            authorize_qemu_peer(&a, &cfg),
+            Err(PeerAuthError::Unconfigured)
+        ));
+
+        let opted_in = PeerAuthConfig {
+            allow_unauthenticated: true,
+            ..PeerAuthConfig::default()
+        };
+        authorize_qemu_peer(&a, &opted_in).expect("explicit opt-in succeeds");
     }
 
+    #[cfg(windows)]
     #[test]
     fn normalizes_windows_verbatim_and_case() {
         let a = Path::new(r"\\?\C:\Tools\QEMU\qemu-system-x86_64.exe");

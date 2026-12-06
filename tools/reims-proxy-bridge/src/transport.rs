@@ -5,14 +5,18 @@ use crate::stack::{run_bridge_engine, FramePool};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::net::Shutdown;
+#[cfg(not(windows))]
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::thread;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
+#[cfg(windows)]
 use uds_windows::{UnixListener, UnixStream};
 
 /// Bounded channel depth matching Reims-Go `packetbridge` (`sendCh = 512`).
 pub const GUEST_FRAME_CHANNEL_CAP: usize = 512;
+pub const GUEST_CTRL_CHANNEL_CAP: usize = 128;
 
 /// Bind a Windows `AF_UNIX` stream listener after removing any stale socket file.
 pub fn bind_unix_listener(path: &Path) -> io::Result<UnixListener> {
@@ -44,6 +48,12 @@ pub async fn serve_unix_listener_with_shutdown(
     proxy_cfg_rx: watch::Receiver<ProxyConfig>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    if !cfg.peer_auth.is_configured() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "peer authentication requires qemu_exe/vm_dir or allow_unauthenticated",
+        ));
+    }
     let listen_path = cfg
         .listen_path
         .clone()
@@ -87,14 +97,31 @@ pub async fn serve_unix_listener_with_shutdown(
         let Some(stream) = next_stream else {
             break;
         };
-        if let Err(err) = peer_auth::authorize_qemu_peer(&stream, &cfg.peer_auth) {
-            eprintln!("[reims-proxy-bridge] rejected unauthorized peer: {err}");
-            let _ = stream.shutdown(Shutdown::Both);
-            continue;
-        }
-        if let Err(err) =
-            serve_unix_stream_with_shutdown(stream, cfg.clone(), proxy_cfg_rx.clone(), shutdown_rx.clone())
-                .await
+        let auth_cfg = cfg.peer_auth.clone();
+        let auth_fut = peer_auth::authorize_qemu_peer_async(stream, auth_cfg);
+        let verified_stream = tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            auth_res = auth_fut => match auth_res {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("[reims-proxy-bridge] rejected unauthorized peer: {err}");
+                    continue;
+                }
+            },
+        };
+        if let Err(err) = serve_unix_stream_with_shutdown(
+            verified_stream,
+            cfg.clone(),
+            proxy_cfg_rx.clone(),
+            shutdown_rx.clone(),
+        )
+        .await
         {
             eprintln!("[reims-proxy-bridge] session ended with error: {err}");
         }
@@ -103,7 +130,9 @@ pub async fn serve_unix_listener_with_shutdown(
         }
     }
 
-    let _ = fs::remove_file(&listen_path);
+    if !cfg.keep_socket_on_exit {
+        let _ = fs::remove_file(&listen_path);
+    }
     Ok(())
 }
 
@@ -128,7 +157,9 @@ async fn serve_unix_stream_with_shutdown(
 
     let pool = FramePool::new(128, 2048);
     let (to_engine_tx, to_engine_rx) = mpsc::channel::<Vec<u8>>(GUEST_FRAME_CHANNEL_CAP);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Vec<u8>>(GUEST_CTRL_CHANNEL_CAP);
     let (from_engine_tx, mut from_engine_rx) = mpsc::channel::<Vec<u8>>(GUEST_FRAME_CHANNEL_CAP);
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(4);
 
     let rx_pool = pool.clone();
     let reader_handle = thread::Builder::new()
@@ -156,7 +187,7 @@ async fn serve_unix_stream_with_shutdown(
     let writer_handle = thread::Builder::new()
         .name("qemu-frame-tx".to_string())
         .spawn(move || {
-            while let Some(buf) = from_engine_rx.blocking_recv() {
+            while let Some(buf) = out_rx.blocking_recv() {
                 let write_res = write_frame(&mut write_stream, &buf);
                 tx_pool.recycle(buf);
                 if let Err(err) = write_res {
@@ -167,8 +198,38 @@ async fn serve_unix_stream_with_shutdown(
             let _ = write_stream.shutdown(Shutdown::Both);
         })?;
 
+    let mux_task = tokio::spawn(async move {
+        loop {
+            let frame = if let Ok(c) = ctrl_rx.try_recv() {
+                c
+            } else {
+                tokio::select! {
+                    biased;
+                    maybe_c = ctrl_rx.recv() => match maybe_c {
+                        Some(c) => c,
+                        None => break,
+                    },
+                    maybe_d = from_engine_rx.recv() => match maybe_d {
+                        Some(d) => d,
+                        None => {
+                            while let Ok(c) = ctrl_rx.try_recv() {
+                                if out_tx.send(c).await.is_err() {
+                                    return;
+                                }
+                            }
+                            break;
+                        }
+                    },
+                }
+            };
+            if out_tx.send(frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
     tokio::select! {
-        _ = run_bridge_engine(cfg, proxy_cfg_rx, to_engine_rx, from_engine_tx, pool) => {}
+        _ = run_bridge_engine(cfg, proxy_cfg_rx, to_engine_rx, ctrl_tx, from_engine_tx, pool) => {}
         _ = async {
             while !*shutdown_rx.borrow() {
                 if shutdown_rx.changed().await.is_err() {
@@ -178,6 +239,7 @@ async fn serve_unix_stream_with_shutdown(
         } => {}
     }
 
+    mux_task.abort();
     let _ = tokio::task::spawn_blocking(move || {
         let _ = reader_handle.join();
         let _ = writer_handle.join();
@@ -200,6 +262,7 @@ where
     let (mut reader, mut writer) = tokio::io::split(stream);
     let pool = FramePool::new(128, 2048);
     let (to_engine_tx, to_engine_rx) = mpsc::channel::<Vec<u8>>(GUEST_FRAME_CHANNEL_CAP);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Vec<u8>>(GUEST_CTRL_CHANNEL_CAP);
     let (from_engine_tx, mut from_engine_rx) = mpsc::channel::<Vec<u8>>(GUEST_FRAME_CHANNEL_CAP);
 
     let rx_pool = pool.clone();
@@ -220,9 +283,34 @@ where
 
     let tx_pool = pool.clone();
     let tx_task = tokio::spawn(async move {
-        while let Some(buf) = from_engine_rx.recv().await {
-            let res = write_frame_async(&mut writer, &buf).await;
-            tx_pool.recycle(buf);
+        loop {
+            let frame = if let Ok(c) = ctrl_rx.try_recv() {
+                c
+            } else {
+                tokio::select! {
+                    biased;
+                    maybe_c = ctrl_rx.recv() => match maybe_c {
+                        Some(c) => c,
+                        None => break,
+                    },
+                    maybe_d = from_engine_rx.recv() => match maybe_d {
+                        Some(d) => d,
+                        None => {
+                            while let Ok(c) = ctrl_rx.try_recv() {
+                                let res = write_frame_async(&mut writer, &c).await;
+                                tx_pool.recycle(c);
+                                if res.is_err() {
+                                    let _ = writer.shutdown().await;
+                                    return;
+                                }
+                            }
+                            break;
+                        }
+                    },
+                }
+            };
+            let res = write_frame_async(&mut writer, &frame).await;
+            tx_pool.recycle(frame);
             if res.is_err() {
                 break;
             }
@@ -230,7 +318,7 @@ where
         let _ = writer.shutdown().await;
     });
 
-    run_bridge_engine(cfg, proxy_cfg_rx, to_engine_rx, from_engine_tx, pool).await;
+    run_bridge_engine(cfg, proxy_cfg_rx, to_engine_rx, ctrl_tx, from_engine_tx, pool).await;
     rx_task.abort();
     tx_task.abort();
     Ok(())

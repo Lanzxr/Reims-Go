@@ -59,14 +59,9 @@ fn main() -> ExitCode {
         );
     }
 
-    let listen_path = cfg.listen_path.clone();
     let res = rt.block_on(async move {
         transport::serve_unix_listener_with_shutdown(cfg, proxy_rx, shutdown_rx).await
     });
-
-    if let Some(path) = listen_path {
-        let _ = std::fs::remove_file(path);
-    }
 
     match res {
         Ok(()) => ExitCode::SUCCESS,

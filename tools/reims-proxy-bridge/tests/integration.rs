@@ -1,4 +1,6 @@
-use reims_proxy_bridge::config::{BridgeConfig, DnsMode, GuestNetConfig, ProxyConfig, ProxyProtocol};
+use reims_proxy_bridge::config::{
+    BridgeConfig, DnsMode, GuestNetConfig, PeerAuthConfig, ProxyConfig, ProxyProtocol,
+};
 use reims_proxy_bridge::dns::{self, extract_a_records, QTYPE_A};
 use reims_proxy_bridge::frame::{read_frame_async, read_frame_into, write_frame, write_frame_async};
 use reims_proxy_bridge::proxy::socks5::{decode_udp_datagram, encode_udp_datagram};
@@ -22,6 +24,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
+
+#[cfg(windows)]
+use uds_windows::UnixStream as TestUnixStream;
+#[cfg(not(windows))]
+use std::os::unix::net::UnixStream as TestUnixStream;
 
 const GUEST_MAC: EthernetAddress = EthernetAddress([0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]);
 
@@ -860,6 +867,10 @@ fn af_unix_windows_listener_serves_framed_dhcp_exchange() {
 
     let cfg = BridgeConfig {
         listen_path: Some(sock_path.clone()),
+        peer_auth: PeerAuthConfig {
+            allow_unauthenticated: true,
+            ..PeerAuthConfig::default()
+        },
         ..BridgeConfig::default()
     };
     let net = cfg.guest_net.clone();
@@ -881,7 +892,7 @@ fn af_unix_windows_listener_serves_framed_dhcp_exchange() {
     // Wait briefly for UnixListener bind.
     let mut client = None;
     for _ in 0..50 {
-        match uds_windows::UnixStream::connect(&sock_path) {
+        match TestUnixStream::connect(&sock_path) {
             Ok(s) => {
                 client = Some(s);
                 break;
@@ -1090,6 +1101,10 @@ async fn hardening_block_lan_max_tcp_rst_fake_ip_tcp_dns_and_shutdown() {
     let sock_path = std::env::temp_dir().join(format!("reims_shutdown_test_{nanos}.sock"));
     let srv_cfg = BridgeConfig {
         listen_path: Some(sock_path.clone()),
+        peer_auth: PeerAuthConfig {
+            allow_unauthenticated: true,
+            ..PeerAuthConfig::default()
+        },
         ..BridgeConfig::default()
     };
     let (_px_tx, px_rx) = watch::channel(srv_cfg.proxy.clone());
@@ -1143,6 +1158,7 @@ async fn test_wait_initial_control_delays_socket_and_preserves_buffered_hot_swit
         .arg("--wait-initial-control")
         .arg("--control-stdin")
         .arg("--exit-on-stdin-eof")
+        .arg("--allow-unauthenticated")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1174,7 +1190,7 @@ async fn test_wait_initial_control_delays_socket_and_preserves_buffered_hot_swit
     assert!(sock_path.exists(), "socket should be bound after initial control line");
 
     let mut stream = loop {
-        match uds_windows::UnixStream::connect(&sock_path) {
+        match TestUnixStream::connect(&sock_path) {
             Ok(s) => break s,
             Err(_) if Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1214,4 +1230,113 @@ async fn test_wait_initial_control_delays_socket_and_preserves_buffered_hot_swit
     assert!(status.success(), "bridge should exit 0 on stdin EOF: {status:?}");
     let _ = tokio::time::timeout(Duration::from_secs(2), http_task).await;
     assert!(!sock_path.exists(), "bridge should delete socket file on clean exit");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fake_ip_udp_reply_preserves_fake_ip_source_when_proxy_returns_real_ip() {
+    // 1. Mock SOCKS5 TCP+UDP Associate returning real server IPv4 (203.0.113.5:9000) in UDP header.
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = tcp_listener.local_addr().unwrap();
+    let udp_relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = udp_relay.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let (mut ctrl, _) = tcp_listener.accept().await.unwrap();
+        let mut greet = [0u8; 3];
+        ctrl.read_exact(&mut greet).await.unwrap();
+        ctrl.write_all(&[0x05, 0x00]).await.unwrap();
+
+        let mut req = [0u8; 10];
+        ctrl.read_exact(&mut req).await.unwrap();
+        assert_eq!(req[1], 0x03); // UDP ASSOCIATE
+        let p = relay_addr.port().to_be_bytes();
+        ctrl.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, p[0], p[1]])
+            .await
+            .unwrap();
+
+        let mut pkt = [0u8; 512];
+        let (n, peer) = udp_relay.recv_from(&mut pkt).await.unwrap();
+        let (dst, body) = decode_udp_datagram(&pkt[..n]).unwrap();
+        assert_eq!(dst, TargetAddr::Domain("quic.fake.test".into(), 443));
+        assert_eq!(body, b"quic-init");
+
+        // Upstream SOCKS5 server replies with resolved literal IPv4 203.0.113.5:443!
+        let real_src = TargetAddr::Ip("203.0.113.5:443".parse().unwrap());
+        let mut reply = Vec::new();
+        encode_udp_datagram(&real_src, b"quic-ack", &mut reply).unwrap();
+        udp_relay.send_to(&reply, peer).await.unwrap();
+
+        let mut hold = [0u8; 1];
+        let _ = ctrl.read(&mut hold).await;
+    });
+
+    let cfg = BridgeConfig {
+        proxy: ProxyConfig {
+            protocol: ProxyProtocol::Socks5,
+            host: proxy_addr.ip().to_string(),
+            port: proxy_addr.port(),
+            dns_mode: DnsMode::FakeIp,
+            enable_udp: true,
+            ..ProxyConfig::default()
+        },
+        peer_auth: PeerAuthConfig {
+            allow_unauthenticated: true,
+            ..PeerAuthConfig::default()
+        },
+        ..BridgeConfig::default()
+    };
+    let net = cfg.guest_net.clone();
+    let (_cfg_tx, cfg_rx) = watch::channel(cfg.proxy.clone());
+    let (bridge_stream, mut guest_stream) = tokio::io::duplex(256 * 1024);
+    let bridge_task = tokio::spawn(async move {
+        run_async_stream_bridge(bridge_stream, cfg, cfg_rx).await.unwrap();
+    });
+
+    // Allocate Fake-IP for quic.fake.test via DNS query.
+    let q = build_dns_query(0x9988, "quic.fake.test");
+    let dns_req = build_udp_frame(net.gateway_mac, net.guest_ip, 51001, net.gateway_ip, 53, &q);
+    write_frame_async(&mut guest_stream, &dns_req).await.unwrap();
+
+    let mut rx_frame = Vec::with_capacity(2048);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        read_frame_async(&mut guest_stream, &mut rx_frame),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    let dns_eth = EthernetFrame::new_checked(&rx_frame).unwrap();
+    let dns_ip = Ipv4Packet::new_checked(dns_eth.payload()).unwrap();
+    let dns_udp = UdpPacket::new_checked(dns_ip.payload()).unwrap();
+    let recs = extract_a_records(dns_udp.payload());
+    let fake_ip = recs[0].1;
+
+    // Guest sends QUIC UDP to Fake-IP -> reply frame to guest MUST spoof back `fake_ip`!
+    let udp_req = build_udp_frame(net.gateway_mac, net.guest_ip, 55000, fake_ip, 443, b"quic-init");
+    write_frame_async(&mut guest_stream, &udp_req).await.unwrap();
+
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        read_frame_async(&mut guest_stream, &mut rx_frame),
+    )
+    .await
+    .expect("timed out waiting for Fake-IP UDP reply")
+    .unwrap()
+    .unwrap();
+    let reply_eth = EthernetFrame::new_checked(&rx_frame).unwrap();
+    let reply_ip = Ipv4Packet::new_checked(reply_eth.payload()).unwrap();
+    assert_eq!(
+        reply_ip.src_addr(),
+        fake_ip,
+        "Fake-IP UDP reply must use guest's Fake-IP so connected UDP sockets do not drop it"
+    );
+    let reply_udp = UdpPacket::new_checked(reply_ip.payload()).unwrap();
+    assert_eq!(reply_udp.src_port(), 443);
+    assert_eq!(reply_udp.dst_port(), 55000);
+    assert_eq!(reply_udp.payload(), b"quic-ack");
+
+    drop(guest_stream);
+    server_task.abort();
+    bridge_task.await.unwrap();
 }

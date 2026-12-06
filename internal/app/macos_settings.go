@@ -944,12 +944,13 @@ func (a *App) syncProxyBridges(changedVMKey string) {
 			continue
 		}
 		cur := b.Config()
+		desired := b.DesiredConfig()
 		next, err := a.proxyBridgeConfigForVM(name, cur.VMDir, cur.GuestMAC, cur.SocketPath)
 		if err != nil {
 			a.emitVMLog(name, networkmsg.Text(a.locale(), "log.proxy_config_invalid"))
 			continue
 		}
-		if sameProxyRuntimeConfig(cur, next) {
+		if sameProxyRuntimeConfig(desired, next) {
 			continue
 		}
 		if err := b.UpdateProxy(next); err != nil {

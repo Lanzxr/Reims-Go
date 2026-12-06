@@ -25,22 +25,29 @@ const (
 	maxRestartBackoff   = 5 * time.Second
 )
 
+// ErrUpdateQueued indicates a validated proxy update could not be written
+// directly because the sidecar is currently restarting and has been queued to
+// apply as soon as the restarted child comes up.
+var ErrUpdateQueued = errors.New("proxy bridge is restarting; update queued for restart")
+
 // Bridge owns one running reims-proxy-bridge sidecar process for a single VM.
 type Bridge struct {
-	updateMu  sync.Mutex // serializes hot-switch stdin writes and state updates
-	mu        sync.Mutex
-	cfg       Config
-	exe       string
-	logFn     func(string)
-	ctx       context.Context
-	cancel    context.CancelFunc
-	closed    bool
-	stdin     io.WriteCloser
-	job       *sidecarproc.SidecarJob
-	exitCh    chan error
-	childGen  uint64
-	doneCh    chan struct{}
-	closeOnce sync.Once
+	updateMu   sync.Mutex // serializes hot-switch stdin writes and state updates
+	mu         sync.Mutex
+	cfg        Config
+	pendingCfg *Config
+	pendingSeq uint64
+	exe        string
+	logFn      func(string)
+	ctx        context.Context
+	cancel     context.CancelFunc
+	closed     bool
+	stdin      io.WriteCloser
+	job        *sidecarproc.SidecarJob
+	exitCh     chan error
+	childGen   uint64
+	doneCh     chan struct{}
+	closeOnce  sync.Once
 }
 
 type childHandle struct {
@@ -120,6 +127,23 @@ func (b *Bridge) Config() Config {
 	return b.cfg
 }
 
+// DesiredConfig returns the latest queued configuration if an update is awaiting
+// sidecar restart recovery, or the active Config otherwise.
+func (b *Bridge) DesiredConfig() Config {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.pendingCfg != nil {
+		return *b.pendingCfg
+	}
+	return b.cfg
+}
+
+func (b *Bridge) queuePendingLocked(cfg Config) {
+	cp := cfg
+	b.pendingCfg = &cp
+	b.pendingSeq++
+}
+
 func (b *Bridge) SocketPath() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -186,14 +210,20 @@ func (b *Bridge) UpdateProxy(next Config) error {
 		return err
 	}
 	stdin := b.stdin
+	if stdin == nil {
+		b.queuePendingLocked(validated)
+		b.mu.Unlock()
+		return networkmsg.Error("proxy_hotswitch", ErrUpdateQueued)
+	}
 	gen := b.childGen
 	b.mu.Unlock()
 
-	if stdin == nil {
-		return networkmsg.Error("proxy_hotswitch", errors.New("proxy bridge is restarting"))
-	}
-
 	if err := writeLineWithTimeout(b.ctx, stdin, line, hotSwitchTimeout); err != nil {
+		b.mu.Lock()
+		if !b.closed && !errors.Is(err, net.ErrClosed) {
+			b.queuePendingLocked(validated)
+		}
+		b.mu.Unlock()
 		return err
 	}
 
@@ -203,10 +233,32 @@ func (b *Bridge) UpdateProxy(next Config) error {
 		return net.ErrClosed
 	}
 	if b.childGen != gen || b.stdin == nil {
-		return networkmsg.Error("proxy_hotswitch", errors.New("proxy bridge restarted during update"))
+		b.queuePendingLocked(validated)
+		return networkmsg.Error("proxy_hotswitch", ErrUpdateQueued)
 	}
 	b.cfg = validated
+	b.pendingCfg = nil
+	b.pendingSeq++
 	return nil
+}
+
+func (b *Bridge) applyReconcileConfig(stdin io.WriteCloser, expectedGen uint64, cfg Config, expectedSeq uint64) bool {
+	line, err := marshalControlLine(cfg)
+	if err != nil {
+		return false
+	}
+	if err := writeLineWithTimeout(b.ctx, stdin, line, hotSwitchTimeout); err != nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.childGen != expectedGen || b.stdin == nil || b.pendingSeq != expectedSeq {
+		return false
+	}
+	b.cfg = cfg
+	b.pendingCfg = nil
+	b.pendingSeq++
+	return true
 }
 
 func writeLineWithTimeout(ctx context.Context, stdin io.WriteCloser, line []byte, timeout time.Duration) error {
@@ -471,26 +523,58 @@ func (b *Bridge) supervise(child *childHandle) {
 			}
 			b.mu.Lock()
 			closed = b.closed
-			cfg := b.cfg
+			startCfg := b.cfg
+			usingPending := false
+			if b.pendingCfg != nil {
+				startCfg = *b.pendingCfg
+				usingPending = true
+			}
+			seqBeforeStart := b.pendingSeq
 			b.mu.Unlock()
 			if closed {
 				return
 			}
-			next, err := b.startChildAndWaitReady(cfg)
+			next, err := b.startChildAndWaitReady(startCfg)
 			if err == nil {
+				b.updateMu.Lock()
 				b.mu.Lock()
 				stillClosed := b.closed
+				var reconcileCfg *Config
+				var reconcileSeq uint64
+				var newGen uint64
 				if !stillClosed {
 					b.stdin = next.stdin
 					b.job = next.job
 					b.exitCh = next.exitCh
 					b.childGen++
+					newGen = b.childGen
+					b.cfg = startCfg
+					if b.pendingCfg != nil {
+						if usingPending && b.pendingSeq == seqBeforeStart {
+							b.pendingCfg = nil
+							b.pendingSeq++
+						} else {
+							cp := *b.pendingCfg
+							reconcileCfg = &cp
+							reconcileSeq = b.pendingSeq
+						}
+					}
 				}
 				b.mu.Unlock()
 				if stillClosed {
+					b.updateMu.Unlock()
 					gracefulShutdownChild(next.stdin, next.job, next.exitCh)
 					return
 				}
+				if usingPending && b.logFn != nil && reconcileCfg == nil {
+					b.logFn(fmt.Sprintf("[reims-proxy-bridge] applied queued proxy config (%s %s:%d) after restart", strings.ToUpper(startCfg.Protocol), startCfg.Host, startCfg.Port))
+				}
+				if reconcileCfg != nil {
+					if b.applyReconcileConfig(next.stdin, newGen, *reconcileCfg, reconcileSeq) && b.logFn != nil {
+						b.logFn(fmt.Sprintf("[reims-proxy-bridge] applied queued proxy config (%s %s:%d) after restart", strings.ToUpper(reconcileCfg.Protocol), reconcileCfg.Host, reconcileCfg.Port))
+					}
+				}
+				b.updateMu.Unlock()
 				child = next
 				backoff = 200 * time.Millisecond
 				break

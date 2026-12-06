@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -306,6 +307,9 @@ func TestUpdateProxyFailurePreservesConfigAndUnblocksHungPipe(t *testing.T) {
 	if got := b.Config(); got.Protocol != "socks5" || got.Port != 1080 {
 		t.Fatalf("b.cfg mutated on failed UpdateProxy: %+v", got)
 	}
+	if desired := b.DesiredConfig(); desired.Protocol != "http" || desired.Port != 7890 {
+		t.Fatalf("expected failed UpdateProxy to queue DesiredConfig for next restart, got %+v", desired)
+	}
 
 	// 2. Wedged pipe must time out without hanging and preserve config cleanly.
 	_, pwHung := io.Pipe()
@@ -337,8 +341,8 @@ func TestUpdateProxyRestartingAndConcurrency(t *testing.T) {
 		SocketPath:  "unused.sock",
 	}
 
-	// 1. While sidecar is restarting (stdin == nil), UpdateProxy must fail and
-	// leave b.cfg unchanged so callers never treat undelivered config as active.
+	// 1. While sidecar is restarting (stdin == nil), UpdateProxy must return
+	// ErrUpdateQueued, leave active b.cfg unchanged, and retain DesiredConfig.
 	restartingBridge := &Bridge{
 		cfg:    baseCfg,
 		ctx:    context.Background(),
@@ -346,15 +350,29 @@ func TestUpdateProxyRestartingAndConcurrency(t *testing.T) {
 		doneCh: make(chan struct{}),
 	}
 	close(restartingBridge.doneCh)
-	if err := restartingBridge.UpdateProxy(Config{Protocol: "http", Host: "127.0.0.1", Port: 7890}); err == nil {
-		t.Fatal("expected UpdateProxy error while bridge stdin is nil")
+	err := restartingBridge.UpdateProxy(Config{Protocol: "http", Host: "127.0.0.1", Port: 7890})
+	if !errors.Is(err, ErrUpdateQueued) {
+		t.Fatalf("expected ErrUpdateQueued while bridge stdin is nil, got: %v", err)
 	}
 	if got := restartingBridge.Config(); got.Protocol != "socks5" || got.Port != 1080 {
-		t.Fatalf("restarting bridge mutated cfg on nil stdin: %+v", got)
+		t.Fatalf("restarting bridge mutated active cfg on nil stdin: %+v", got)
+	}
+	if desired := restartingBridge.DesiredConfig(); desired.Protocol != "http" || desired.Port != 7890 {
+		t.Fatalf("restarting bridge did not queue DesiredConfig: %+v", desired)
+	}
+	// Reverting desired config back to active before restart completes must
+	// overwrite the queued update cleanly.
+	err = restartingBridge.UpdateProxy(Config{Protocol: "socks5", Host: "127.0.0.1", Port: 1080})
+	if !errors.Is(err, ErrUpdateQueued) {
+		t.Fatalf("expected ErrUpdateQueued when reverting queued config, got: %v", err)
+	}
+	if desired := restartingBridge.DesiredConfig(); desired.Protocol != "socks5" || desired.Port != 1080 {
+		t.Fatalf("reverted DesiredConfig did not overwrite pending update: %+v", desired)
 	}
 
 	// 2. If supervise restarts the child while UpdateProxy is writing to the old
-	// pipe, UpdateProxy must reject committing stale config even if Write returns nil.
+	// pipe, UpdateProxy must return ErrUpdateQueued, keep active b.cfg unchanged,
+	// and queue the update for the new child.
 	var raceBridge *Bridge
 	raceBridge = &Bridge{
 		cfg:      baseCfg,
@@ -373,11 +391,53 @@ func TestUpdateProxyRestartingAndConcurrency(t *testing.T) {
 		doneCh: make(chan struct{}),
 	}
 	close(raceBridge.doneCh)
-	if err := raceBridge.UpdateProxy(Config{Protocol: "http", Host: "127.0.0.1", Port: 7890}); err == nil {
-		t.Fatal("expected UpdateProxy error when child restarts mid-write")
+	err = raceBridge.UpdateProxy(Config{Protocol: "http", Host: "127.0.0.1", Port: 7890})
+	if !errors.Is(err, ErrUpdateQueued) {
+		t.Fatalf("expected ErrUpdateQueued when child restarts mid-write, got: %v", err)
 	}
 	if got := raceBridge.Config(); got.Protocol != "socks5" || got.Port != 1080 {
-		t.Fatalf("mid-write restart mutated cfg: %+v", got)
+		t.Fatalf("mid-write restart mutated active cfg: %+v", got)
+	}
+	if desired := raceBridge.DesiredConfig(); desired.Protocol != "http" || desired.Port != 7890 {
+		t.Fatalf("mid-write restart did not queue DesiredConfig: %+v", desired)
+	}
+
+	// 2b. Reconcile path after child startup commits queued config and clears pending.
+	var reconciledPort int
+	reconcileBridge := &Bridge{
+		cfg:      baseCfg,
+		childGen: 2,
+		stdin: &hookWriteCloser{
+			onWrite: func(p []byte) error {
+				var payload struct {
+					Port int `json:"port"`
+				}
+				if err := json.Unmarshal(p, &payload); err != nil {
+					return err
+				}
+				reconciledPort = payload.Port
+				return nil
+			},
+		},
+		pendingCfg: &Config{
+			Protocol:    "http",
+			Host:        "127.0.0.1",
+			Port:        7899,
+			DNSMode:     "proxy_tcp",
+			DNSUpstream: "1.1.1.1:53",
+			SocketPath:  "unused.sock",
+		},
+		pendingSeq: 3,
+		ctx:        context.Background(),
+		cancel:     func() {},
+		doneCh:     make(chan struct{}),
+	}
+	close(reconcileBridge.doneCh)
+	if ok := reconcileBridge.applyReconcileConfig(reconcileBridge.stdin, 2, *reconcileBridge.pendingCfg, 3); !ok {
+		t.Fatal("expected applyReconcileConfig to succeed")
+	}
+	if reconciledPort != 7899 || reconcileBridge.Config().Port != 7899 || reconcileBridge.DesiredConfig().Port != 7899 {
+		t.Fatalf("reconcile did not commit config: wrote=%d active=%+v desired=%+v", reconciledPort, reconcileBridge.Config(), reconcileBridge.DesiredConfig())
 	}
 
 	// 3. Concurrent UpdateProxy calls must serialize pipe writes with b.cfg
@@ -455,6 +515,138 @@ func TestUpdateProxyRestartingAndConcurrency(t *testing.T) {
 	if got := liveBridge.Config().Port; got != lastPort {
 		t.Fatalf("b.Config().Port = %d diverged from last stdin write port %d (order=%v)", got, lastPort, writtenPorts)
 	}
+}
+
+func TestSuperviseAppliesQueuedUpdateAcrossRestartWithRealBinary(t *testing.T) {
+	if len(embeddedBridgeGzip) == 0 && strings.TrimSpace(os.Getenv(EnvExecutable)) == "" {
+		t.Skip("embedded reims-proxy-bridge binary not bundled on this platform")
+	}
+	dataRoot := t.TempDir()
+
+	httpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock http: %v", err)
+	}
+	defer httpLn.Close()
+	httpPort := httpLn.Addr().(*net.TCPAddr).Port
+
+	reqCh := make(chan string, 1)
+	go func() {
+		conn, err := httpLn.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 512)
+		n, _ := conn.Read(buf)
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		reqCh <- string(buf[:n])
+	}()
+
+	sockDir, err := os.MkdirTemp("", "pbrestart*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "p.sock")
+
+	b, err := Open(Config{
+		Protocol:             "socks5",
+		Host:                 "127.0.0.1",
+		Port:                 1,
+		DNSMode:              "proxy_tcp",
+		DNSUpstream:          "1.1.1.1:53",
+		SocketPath:           sockPath,
+		AllowUnauthenticated: true,
+		DataRoot:             dataRoot,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer b.Close()
+
+	// Force the active child to exit unexpectedly (--exit-on-stdin-eof) so
+	// supervise enters its restart backoff window with b.stdin == nil.
+	b.mu.Lock()
+	initialStdin := b.stdin
+	b.mu.Unlock()
+	if initialStdin == nil {
+		t.Fatal("expected active stdin pipe after Open")
+	}
+	_ = initialStdin.Close()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		b.mu.Lock()
+		isRestarting := b.stdin == nil
+		b.mu.Unlock()
+		if isRestarting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for supervise to enter restart backoff")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Enqueue an update while sidecar is restarting (stdin == nil).
+	if err := b.UpdateProxy(Config{
+		Protocol:      "http",
+		Host:          "127.0.0.1",
+		Port:          httpPort,
+		EnableUDP:     false,
+		DNSMode:       "proxy_tcp",
+		DNSUpstream:   "1.1.1.1:53",
+		BlockLAN:      true,
+		ResetOnSwitch: true,
+	}); !errors.Is(err, ErrUpdateQueued) {
+		t.Fatalf("expected ErrUpdateQueued during restart backoff, got: %v", err)
+	}
+	if b.DesiredConfig().Port != httpPort {
+		t.Fatalf("DesiredConfig().Port = %d, want %d", b.DesiredConfig().Port, httpPort)
+	}
+
+	// Wait for supervise to restart the sidecar with the queued HTTP proxy.
+	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for {
+		b.mu.Lock()
+		live := b.stdin != nil
+		activePort := b.cfg.Port
+		b.mu.Unlock()
+		if live && activePort == httpPort {
+			break
+		}
+		if waitCtx.Err() != nil {
+			t.Fatalf("timed out waiting for restarted bridge to apply queued port %d (active=%d)", httpPort, activePort)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := b.WaitConnected(waitCtx); err != nil {
+		t.Fatalf("WaitConnected after restart: %v", err)
+	}
+
+	conn, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatalf("dial unix socket after restart: %v", err)
+	}
+	syn := buildSynEthernetFrame()
+	pkt := make([]byte, 4+len(syn))
+	binary.BigEndian.PutUint32(pkt[:4], uint32(len(syn)))
+	copy(pkt[4:], syn)
+	if _, err := conn.Write(pkt); err != nil {
+		_ = conn.Close()
+		t.Fatalf("write SYN after restart: %v", err)
+	}
+	select {
+	case req := <-reqCh:
+		if !strings.HasPrefix(req, "CONNECT 93.184.216.34:80 HTTP/1.1") {
+			t.Fatalf("unexpected CONNECT request after restart: %q", req)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for restarted bridge to route via queued HTTP CONNECT")
+	}
+	_ = conn.Close()
 }
 
 func TestCloseSkipsUnlinkWhenNewerBridgeOwnsSocket(t *testing.T) {

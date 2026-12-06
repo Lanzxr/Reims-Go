@@ -27,6 +27,7 @@ const (
 
 // Bridge owns one running reims-proxy-bridge sidecar process for a single VM.
 type Bridge struct {
+	updateMu  sync.Mutex // serializes hot-switch stdin writes and state updates
 	mu        sync.Mutex
 	cfg       Config
 	exe       string
@@ -37,6 +38,7 @@ type Bridge struct {
 	stdin     io.WriteCloser
 	job       *sidecarproc.SidecarJob
 	exitCh    chan error
+	childGen  uint64
 	doneCh    chan struct{}
 	closeOnce sync.Once
 }
@@ -105,6 +107,7 @@ func Open(cfg Config, logFn func(string)) (*Bridge, error) {
 	b.stdin = child.stdin
 	b.job = child.job
 	b.exitCh = child.exitCh
+	b.childGen = 1
 	b.mu.Unlock()
 
 	go b.supervise(child)
@@ -154,6 +157,9 @@ func (b *Bridge) WaitConnected(ctx context.Context) error {
 // UpdateProxy hot-switches upstream proxy/DNS settings over stdin without
 // restarting the sidecar or holding b.mu across pipe writes.
 func (b *Bridge) UpdateProxy(next Config) error {
+	b.updateMu.Lock()
+	defer b.updateMu.Unlock()
+
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
@@ -180,12 +186,12 @@ func (b *Bridge) UpdateProxy(next Config) error {
 		return err
 	}
 	stdin := b.stdin
-	if stdin == nil {
-		b.cfg = validated
-		b.mu.Unlock()
-		return nil
-	}
+	gen := b.childGen
 	b.mu.Unlock()
+
+	if stdin == nil {
+		return networkmsg.Error("proxy_hotswitch", errors.New("proxy bridge is restarting"))
+	}
 
 	if err := writeLineWithTimeout(b.ctx, stdin, line, hotSwitchTimeout); err != nil {
 		return err
@@ -195,6 +201,9 @@ func (b *Bridge) UpdateProxy(next Config) error {
 	defer b.mu.Unlock()
 	if b.closed {
 		return net.ErrClosed
+	}
+	if b.childGen != gen || b.stdin == nil {
+		return networkmsg.Error("proxy_hotswitch", errors.New("proxy bridge restarted during update"))
 	}
 	b.cfg = validated
 	return nil
@@ -440,10 +449,10 @@ func (b *Bridge) supervise(child *childHandle) {
 
 		b.mu.Lock()
 		closed := b.closed
-		cfg := b.cfg
 		b.stdin = nil
 		b.job = nil
 		b.exitCh = nil
+		b.childGen++
 		b.mu.Unlock()
 		if closed {
 			return
@@ -462,7 +471,7 @@ func (b *Bridge) supervise(child *childHandle) {
 			}
 			b.mu.Lock()
 			closed = b.closed
-			cfg = b.cfg
+			cfg := b.cfg
 			b.mu.Unlock()
 			if closed {
 				return
@@ -475,6 +484,7 @@ func (b *Bridge) supervise(child *childHandle) {
 					b.stdin = next.stdin
 					b.job = next.job
 					b.exitCh = next.exitCh
+					b.childGen++
 				}
 				b.mu.Unlock()
 				if stillClosed {

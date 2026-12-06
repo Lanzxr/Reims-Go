@@ -314,6 +314,149 @@ func TestUpdateProxyFailurePreservesConfigAndUnblocksHungPipe(t *testing.T) {
 	}
 }
 
+type hookWriteCloser struct {
+	onWrite func([]byte) error
+}
+
+func (h *hookWriteCloser) Write(p []byte) (int, error) {
+	if err := h.onWrite(p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (h *hookWriteCloser) Close() error { return nil }
+
+func TestUpdateProxyRestartingAndConcurrency(t *testing.T) {
+	baseCfg := Config{
+		Protocol:    "socks5",
+		Host:        "127.0.0.1",
+		Port:        1080,
+		DNSMode:     "proxy_tcp",
+		DNSUpstream: "1.1.1.1:53",
+		SocketPath:  "unused.sock",
+	}
+
+	// 1. While sidecar is restarting (stdin == nil), UpdateProxy must fail and
+	// leave b.cfg unchanged so callers never treat undelivered config as active.
+	restartingBridge := &Bridge{
+		cfg:    baseCfg,
+		ctx:    context.Background(),
+		cancel: func() {},
+		doneCh: make(chan struct{}),
+	}
+	close(restartingBridge.doneCh)
+	if err := restartingBridge.UpdateProxy(Config{Protocol: "http", Host: "127.0.0.1", Port: 7890}); err == nil {
+		t.Fatal("expected UpdateProxy error while bridge stdin is nil")
+	}
+	if got := restartingBridge.Config(); got.Protocol != "socks5" || got.Port != 1080 {
+		t.Fatalf("restarting bridge mutated cfg on nil stdin: %+v", got)
+	}
+
+	// 2. If supervise restarts the child while UpdateProxy is writing to the old
+	// pipe, UpdateProxy must reject committing stale config even if Write returns nil.
+	var raceBridge *Bridge
+	raceBridge = &Bridge{
+		cfg:      baseCfg,
+		childGen: 1,
+		stdin: &hookWriteCloser{
+			onWrite: func([]byte) error {
+				raceBridge.mu.Lock()
+				raceBridge.stdin = nil
+				raceBridge.childGen++
+				raceBridge.mu.Unlock()
+				return nil
+			},
+		},
+		ctx:    context.Background(),
+		cancel: func() {},
+		doneCh: make(chan struct{}),
+	}
+	close(raceBridge.doneCh)
+	if err := raceBridge.UpdateProxy(Config{Protocol: "http", Host: "127.0.0.1", Port: 7890}); err == nil {
+		t.Fatal("expected UpdateProxy error when child restarts mid-write")
+	}
+	if got := raceBridge.Config(); got.Protocol != "socks5" || got.Port != 1080 {
+		t.Fatalf("mid-write restart mutated cfg: %+v", got)
+	}
+
+	// 3. Concurrent UpdateProxy calls must serialize pipe writes with b.cfg
+	// updates without blocking readers like Config().
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var writtenMu sync.Mutex
+	var writtenPorts []int
+	var enterOnce sync.Once
+
+	liveBridge := &Bridge{
+		cfg:      baseCfg,
+		childGen: 1,
+		stdin: &hookWriteCloser{
+			onWrite: func(p []byte) error {
+				var payload struct {
+					Port int `json:"port"`
+				}
+				if err := json.Unmarshal(p, &payload); err != nil {
+					return err
+				}
+				if payload.Port == 7891 {
+					enterOnce.Do(func() { close(firstEntered) })
+					<-releaseFirst
+				}
+				writtenMu.Lock()
+				writtenPorts = append(writtenPorts, payload.Port)
+				writtenMu.Unlock()
+				return nil
+			},
+		},
+		ctx:    context.Background(),
+		cancel: func() {},
+		doneCh: make(chan struct{}),
+	}
+	close(liveBridge.doneCh)
+
+	errCh := make(chan error, 5)
+	go func() {
+		errCh <- liveBridge.UpdateProxy(Config{Protocol: "http", Host: "127.0.0.1", Port: 7891})
+	}()
+	<-firstEntered
+
+	// Config() must not wait for the blocked stdin write.
+	cfgDone := make(chan Config, 1)
+	go func() { cfgDone <- liveBridge.Config() }()
+	select {
+	case got := <-cfgDone:
+		if got.Port != 1080 {
+			t.Fatalf("unexpected cfg while first write blocked: %+v", got)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("Config() blocked while UpdateProxy wrote to stdin")
+	}
+
+	for port := 7892; port <= 7895; port++ {
+		p := port
+		go func() {
+			errCh <- liveBridge.UpdateProxy(Config{Protocol: "http", Host: "127.0.0.1", Port: p})
+		}()
+	}
+	close(releaseFirst)
+
+	for i := 0; i < 5; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent UpdateProxy #%d failed: %v", i, err)
+		}
+	}
+	writtenMu.Lock()
+	defer writtenMu.Unlock()
+	if len(writtenPorts) != 5 || writtenPorts[0] != 7891 {
+		t.Fatalf("unexpected write order: %v", writtenPorts)
+	}
+	lastPort := writtenPorts[len(writtenPorts)-1]
+	if got := liveBridge.Config().Port; got != lastPort {
+		t.Fatalf("b.Config().Port = %d diverged from last stdin write port %d (order=%v)", got, lastPort, writtenPorts)
+	}
+}
+
 func TestCloseSkipsUnlinkWhenNewerBridgeOwnsSocket(t *testing.T) {
 	if len(embeddedBridgeGzip) == 0 && strings.TrimSpace(os.Getenv(EnvExecutable)) == "" {
 		t.Skip("embedded reims-proxy-bridge binary not bundled on this platform")

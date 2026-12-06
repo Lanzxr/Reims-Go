@@ -5,7 +5,7 @@
   "netProxy": "代理隔离",
   "netCustom": "自定义网络",
   "specNetBridgeTip": "通过 Npcap 使用所选出口接入局域网，地址由局域网分配",
-  "specNetProxyTip": "全部出站流量经 reims-proxy-bridge 独占走已配置的 SOCKS5/HTTP 代理并启用断网锁",
+  "specNetProxyTip": "全部出站流量独占走已配置的 SOCKS5 / HTTP 代理，代理断开即断网",
   "showWindow": "显示窗口",
   "enterFullscreen": "进入全屏",
   "exitFullscreen": "退出全屏",

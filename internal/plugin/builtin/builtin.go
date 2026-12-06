@@ -500,8 +500,8 @@ func defProxyBridge(ver string, cb HostCallbacks, desiredFn func(string, bool) b
 			Version: ver,
 			Name:    plugin.LocalizedText{ZhCN: "代理网络网关", EnUS: "Proxy Network Bridge"},
 			Description: plugin.LocalizedText{
-				ZhCN: "轻量级 Rust 用户态 SOCKS5 / HTTP 代理网关，内置 Kill Switch 强制接管虚拟机全部出站流量（无 VM 使用代理时零进程开销）",
-				EnUS: "Lightweight Rust userspace SOCKS5 / HTTP CONNECT bridge enforcing strict kill-switch proxy routing for VM outbound traffic",
+				ZhCN: "强制虚拟机全部出站流量走 SOCKS5 / HTTP 代理，代理断开即断网，绝不回退直连",
+				EnUS: "Force all VM outbound traffic through SOCKS5 / HTTP proxy; disconnects if the proxy drops without falling back to direct access",
 			},
 			Publisher:      "Reims-Go",
 			License:        "Apache-2.0",

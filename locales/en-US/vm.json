@@ -5,7 +5,7 @@
   "netProxy": "Proxy isolated",
   "netCustom": "Custom network",
   "specNetBridgeTip": "Joins the LAN through Npcap on the selected uplink; the LAN supplies its address",
-  "specNetProxyTip": "All VM traffic is isolated via reims-proxy-bridge through your configured SOCKS5/HTTP proxy",
+  "specNetProxyTip": "All outbound traffic routes exclusively through your SOCKS5 / HTTP proxy and disconnects if the proxy drops",
   "showWindow": "Show window",
   "enterFullscreen": "Enter full screen",
   "exitFullscreen": "Exit full screen",

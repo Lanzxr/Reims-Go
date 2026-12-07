@@ -8,20 +8,29 @@ use smoltcp::wire::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const DNS_PORT: u16 = 53;
 pub const QTYPE_A: u16 = 1;
 pub const QTYPE_AAAA: u16 = 28;
 pub const QCLASS_IN: u16 = 1;
+pub const DNS_RESPONSE_CACHE_CAP: usize = 512;
 const MAX_TCP_DNS_MSG_LEN: usize = 16_384;
 const MAX_DNS_WIRE_NAME_LEN: usize = 255;
 const MAX_DNS_PRESENTATION_LEN: usize = 253;
+const DNS_MAX_CACHE_TTL_SECS: u32 = 120;
+const DNS_NODATA_CACHE_TTL_SECS: u32 = 30;
+const DNS_NXDOMAIN_CACHE_TTL_SECS: u32 = 15;
+const DNS_RESOLVE_TIMEOUT_MIN_MS: u64 = 100;
+const DNS_RESOLVE_TIMEOUT_MAX_MS: u64 = 5_000;
 /// Max UDP payload that fits inside an Ethernet II + IPv4 + UDP frame without exceeding `MAX_ETH_FRAME_LEN`.
 pub const MAX_UDP_PAYLOAD_LEN: usize = MAX_ETH_FRAME_LEN - 14 - 20 - 8;
 /// Standard unfragmented 1500-MTU Ethernet+IPv4+UDP payload limit for UDP DNS replies.
 pub const MAX_UDP_DNS_REPLY_LEN: usize = 1472;
 const FAKE_IP_DEFAULT_TTL: u32 = 15;
+
+pub type DnsQueryKey = (String, u16, u16);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsQuestion {
@@ -322,6 +331,184 @@ pub fn is_safe_routable_domain(domain: &str) -> bool {
     true
 }
 
+#[derive(Debug, Clone)]
+struct CachedDnsEntry {
+    response: Vec<u8>,
+    expires_at: Instant,
+}
+
+/// Bounded FIFO forward DNS response cache for `proxy_tcp` mode.
+///
+/// Keyed by lowercase `(qname, qtype, qclass)` and capped at [`DNS_RESPONSE_CACHE_CAP`]
+/// entries (~150–300 KiB worst case) so macOS retries and repeat lookups resolve in-memory
+/// without opening new upstream proxy TCP connections.
+#[derive(Debug)]
+pub struct DnsResponseCache {
+    cap: usize,
+    map: HashMap<DnsQueryKey, CachedDnsEntry>,
+    order: VecDeque<DnsQueryKey>,
+}
+
+impl DnsResponseCache {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(16),
+            map: HashMap::with_capacity(cap.min(256)),
+            order: VecDeque::with_capacity(cap.min(256)),
+        }
+    }
+
+    pub fn lookup(&mut self, query: &[u8], now: Instant) -> Option<Vec<u8>> {
+        let q = parse_dns_query(query)?;
+        let key = (q.qname, q.qtype, q.qclass);
+        let expired = match self.map.get(&key) {
+            Some(entry) => now >= entry.expires_at,
+            None => return None,
+        };
+        if expired {
+            self.map.remove(&key);
+            self.order.retain(|k| k != &key);
+            return None;
+        }
+        let entry = self.map.get(&key)?;
+        adapt_dns_reply(query, &entry.response)
+    }
+
+    pub fn insert(&mut self, response: &[u8], now: Instant) {
+        if response.len() < 12 || response.len() > MAX_UDP_DNS_REPLY_LEN {
+            return;
+        }
+        if (response[2] & 0x80) == 0 || (response[2] & 0x02) != 0 {
+            return;
+        }
+        if u16::from_be_bytes([response[4], response[5]]) != 1 {
+            return;
+        }
+        let Some((qname, offset)) = read_dns_name(response, 12) else {
+            return;
+        };
+        if offset + 4 > response.len() || !is_safe_routable_domain(&qname) {
+            return;
+        }
+        let qtype = u16::from_be_bytes([response[offset], response[offset + 1]]);
+        let qclass = u16::from_be_bytes([response[offset + 2], response[offset + 3]]);
+        let Some(ttl_secs) = extract_min_ttl(response) else {
+            return;
+        };
+
+        let key = (qname, qtype, qclass);
+        let entry = CachedDnsEntry {
+            response: response.to_vec(),
+            expires_at: now + Duration::from_secs(ttl_secs as u64),
+        };
+        if self.map.contains_key(&key) {
+            self.map.insert(key, entry);
+            return;
+        }
+        while self.order.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, entry);
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
+
+/// Extract a cache TTL in seconds from a DNS response (`NOERROR` or `NXDOMAIN`).
+/// Returns `None` for non-cacheable RCODEs (`SERVFAIL`/`REFUSED`/`FORMERR`) or `TTL == 0`.
+fn extract_min_ttl(response: &[u8]) -> Option<u32> {
+    if response.len() < 12 || (response[2] & 0x80) == 0 || (response[2] & 0x02) != 0 {
+        return None;
+    }
+    let rcode = response[3] & 0x0F;
+    match rcode {
+        0 => {}
+        3 => return Some(DNS_NXDOMAIN_CACHE_TTL_SECS),
+        _ => return None,
+    }
+    let qdcount = u16::from_be_bytes([response[4], response[5]]) as usize;
+    if qdcount != 1 {
+        return None;
+    }
+    let (_, next) = read_dns_name(response, 12)?;
+    let mut offset = next + 4;
+    if offset > response.len() {
+        return None;
+    }
+    let ancount = u16::from_be_bytes([response[6], response[7]]) as usize;
+    if ancount == 0 {
+        return Some(DNS_NODATA_CACHE_TTL_SECS);
+    }
+
+    let mut min_ttl: Option<u32> = None;
+    for _ in 0..ancount {
+        let (_, rr_next) = read_dns_name(response, offset)?;
+        if rr_next + 10 > response.len() {
+            return None;
+        }
+        let ttl = u32::from_be_bytes([
+            response[rr_next + 4],
+            response[rr_next + 5],
+            response[rr_next + 6],
+            response[rr_next + 7],
+        ]);
+        let rdlen = u16::from_be_bytes([response[rr_next + 8], response[rr_next + 9]]) as usize;
+        let rdata_end = rr_next + 10 + rdlen;
+        if rdata_end > response.len() {
+            return None;
+        }
+        min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
+        offset = rdata_end;
+    }
+    min_ttl
+        .filter(|&ttl| ttl > 0)
+        .map(|ttl| ttl.min(DNS_MAX_CACHE_TTL_SECS))
+}
+
+/// Adapt an upstream or cached DNS response so its transaction ID, `RD` bit,
+/// and question wire bytes match `query` cleanly (handling oversized replies with `TC=1`).
+pub fn adapt_dns_reply(query: &[u8], raw_reply: &[u8]) -> Option<Vec<u8>> {
+    let q = parse_dns_query(query)?;
+    if raw_reply.len() > MAX_UDP_DNS_REPLY_LEN {
+        let mut truncated = build_truncated_reply(raw_reply)?;
+        truncated[0..2].copy_from_slice(&query[0..2]);
+        truncated[2] = (truncated[2] & !0x01) | (query[2] & 0x01);
+        return Some(truncated);
+    }
+    if raw_reply.len() < 12 || (raw_reply[2] & 0x80) == 0 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([raw_reply[4], raw_reply[5]]);
+    if qdcount != 1 {
+        return None;
+    }
+    let mut out = raw_reply.to_vec();
+    if out.len() >= q.question_end
+        && out[12..q.question_end].eq_ignore_ascii_case(&query[12..q.question_end])
+    {
+        out[12..q.question_end].copy_from_slice(&query[12..q.question_end]);
+    } else {
+        let (rname, next) = read_dns_name(&out, 12)?;
+        if next + 4 > out.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([out[next], out[next + 1]]);
+        let rclass = u16::from_be_bytes([out[next + 2], out[next + 3]]);
+        if rname != q.qname || rtype != q.qtype || rclass != q.qclass {
+            return None;
+        }
+    }
+    out[0..2].copy_from_slice(&query[0..2]);
+    out[2] = (out[2] & !0x01) | (query[2] & 0x01);
+    Some(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DomainCacheEntry {
     Unique(String),
@@ -502,8 +689,24 @@ pub fn resolve_target(
 }
 
 /// Forward a raw DNS wire query over TCP via the active proxy (`socks5` or `http`),
-/// preventing any direct host-OS DNS leaks.
+/// preventing any direct host-OS DNS leaks, with a bounded end-to-end timeout covering
+/// dial, handshake, write, and response read.
 pub async fn resolve_dns_via_proxy(
+    query: &[u8],
+    cfg: &ProxyConfig,
+) -> Result<Vec<u8>, ProxyError> {
+    let timeout_ms = cfg
+        .connect_timeout_ms
+        .clamp(DNS_RESOLVE_TIMEOUT_MIN_MS, DNS_RESOLVE_TIMEOUT_MAX_MS);
+    tokio::time::timeout(
+        Duration::from_millis(timeout_ms),
+        resolve_dns_via_proxy_inner(query, cfg),
+    )
+    .await
+    .map_err(|_| ProxyError::Timeout)?
+}
+
+async fn resolve_dns_via_proxy_inner(
     query: &[u8],
     cfg: &ProxyConfig,
 ) -> Result<Vec<u8>, ProxyError> {
@@ -799,5 +1002,83 @@ mod tests {
         let truncated = build_truncated_reply(&oversized_dns).expect("truncated DNS reply");
         assert!(truncated.len() <= MAX_UDP_DNS_REPLY_LEN);
         assert_ne!(truncated[2] & 0x02, 0, "expected TC=1 bit set");
+    }
+
+    #[test]
+    fn dns_response_cache_hits_rewrites_id_respects_ttl_and_skips_servfail() {
+        let mut cache = DnsResponseCache::new(16);
+        let t0 = Instant::now();
+
+        let q1 = sample_dns_query(0x1111, "api.example.com", QTYPE_A);
+        let resp = build_ip_reply(&q1, Ipv4Addr::new(93, 184, 216, 34), 300).unwrap();
+        cache.insert(&resp, t0);
+
+        // Hit with different transaction ID, RD=0, and mixed-case question echoes caller casing.
+        let mut q2 = sample_dns_query(0x2222, "API.Example.COM", QTYPE_A);
+        q2[2] &= !0x01; // RD=0
+        let hit = cache
+            .lookup(&q2, t0 + Duration::from_secs(119))
+            .expect("cache hit before clamped 120s TTL expires");
+        assert_eq!(&hit[0..2], &0x2222u16.to_be_bytes());
+        assert_eq!(hit[2] & 0x01, 0, "RD bit must match caller");
+        assert_eq!(&hit[12..q2.len()], &q2[12..], "question casing preserved");
+
+        // Clamped max TTL (120s) expires even though upstream TTL was 300s.
+        assert!(cache.lookup(&q2, t0 + Duration::from_secs(120)).is_none());
+
+        // TTL=0 answer must not be cached per RFC 2181.
+        let resp_ttl0 = build_ip_reply(&q1, Ipv4Addr::new(1, 2, 3, 4), 0).unwrap();
+        cache.insert(&resp_ttl0, t0);
+        assert!(cache.lookup(&q1, t0).is_none());
+
+        // SERVFAIL / REFUSED must never be cached.
+        let sf = build_servfail(&q1).unwrap();
+        cache.insert(&sf, t0);
+        assert!(cache.lookup(&q1, t0).is_none());
+
+        // NXDOMAIN caches for 15s and clear() drops everything.
+        let mut nx = build_empty_noerror(&q1).unwrap();
+        nx[3] = (nx[3] & 0xF0) | 3; // RCODE=3 (NXDOMAIN)
+        cache.insert(&nx, t0);
+        assert!(cache.lookup(&q1, t0 + Duration::from_secs(14)).is_some());
+        cache.clear();
+        assert!(cache.lookup(&q1, t0).is_none());
+    }
+
+    #[tokio::test]
+    async fn resolve_dns_via_proxy_times_out_when_proxy_stalls_after_connect() {
+        use crate::config::ProxyProtocol;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await;
+            // Optimistic CONNECT succeeded, now blackhole the tunneled DNS query.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let cfg = ProxyConfig {
+            protocol: ProxyProtocol::Http,
+            host: "127.0.0.1".to_string(),
+            port: addr.port(),
+            username: None,
+            password: None,
+            dns_mode: DnsMode::ProxyTcp,
+            dns_upstream: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
+            block_lan: true,
+            enable_udp: false,
+            connect_timeout_ms: 150,
+            reset_on_switch: true,
+        };
+        let q = sample_dns_query(0x7777, "slow.example.com", QTYPE_A);
+        let err = resolve_dns_via_proxy(&q, &cfg)
+            .await
+            .expect_err("blackholed post-CONNECT DNS query must time out");
+        assert!(matches!(err, ProxyError::Timeout), "got {err:?}");
+        server.abort();
     }
 }

@@ -1,6 +1,8 @@
 use crate::config::{BridgeConfig, DnsMode, GuestNetConfig, ProxyConfig};
 use crate::dhcp::{self, DhcpOutcome};
-use crate::dns::{self, DomainCache, FakeIpPool, DNS_PORT};
+use crate::dns::{
+    self, DnsQueryKey, DnsResponseCache, DomainCache, FakeIpPool, DNS_PORT, DNS_RESPONSE_CACHE_CAP,
+};
 use crate::frame::MAX_ETH_FRAME_LEN;
 use crate::proxy::{connect_via_proxy, open_udp_via_proxy, TargetAddr};
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
@@ -13,7 +15,7 @@ use smoltcp::wire::{
     Ipv4Cidr, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber, UdpPacket,
     UdpRepr,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,6 +34,7 @@ const MAX_LOCAL_TCP_DNS_TX_QUEUE: usize = 64;
 const DOMAIN_CACHE_CAP: usize = 2048;
 const FAKE_IP_POOL_CAP: usize = 4096;
 const MAX_INFLIGHT_DNS_QUERIES: usize = 64;
+const MAX_DNS_WAITERS_PER_KEY: usize = 16;
 const CONTROL_QUEUE_CAP: usize = 256;
 
 /// Lock-light bounded frame buffer pool shared between socket I/O and the bridge engine.
@@ -217,7 +220,15 @@ impl TcpConnEntry {
 }
 
 type UdpSessionKey = (Ipv4Addr, u16, Ipv4Addr);
-type DnsInflightKey = (u16, String, u16);
+
+struct DnsWaiter {
+    query: Vec<u8>,
+    guest_mac: EthernetAddress,
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+}
 
 struct UdpSessionHandle {
     tx: mpsc::Sender<(TargetAddr, Vec<u8>)>,
@@ -228,13 +239,88 @@ struct UdpSessionHandle {
 
 enum GatewayEvent {
     DnsReply {
+        key: Option<DnsQueryKey>,
+        epoch: u64,
         raw_dns: Option<Vec<u8>>,
-        inflight_key: Option<DnsInflightKey>,
         frame: Vec<u8>,
     },
-    DnsDone(DnsInflightKey),
+    DnsDone(DnsQueryKey),
     GuestFrame(Vec<u8>),
     UdpSessionClosed(UdpSessionKey),
+}
+
+fn send_waiter_replies(
+    waiters: Vec<DnsWaiter>,
+    raw_dns: Option<&[u8]>,
+    net: &GuestNetConfig,
+    ctrl_tx: &mpsc::Sender<Vec<u8>>,
+    pending_ctrl: &mut VecDeque<Vec<u8>>,
+) {
+    for w in waiters {
+        let payload = raw_dns
+            .and_then(|raw| dns::adapt_dns_reply(&w.query, raw))
+            .or_else(|| dns::build_servfail(&w.query));
+        if let Some(payload) = payload {
+            if let Some(frame) = dns::build_dns_udp_reply_frame(
+                w.guest_mac,
+                net,
+                w.src_ip,
+                w.src_port,
+                w.dst_ip,
+                w.dst_port,
+                &payload,
+            ) {
+                enqueue_ctrl(frame, ctrl_tx, pending_ctrl);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_gateway_event(
+    ev: GatewayEvent,
+    dns_cfg_epoch: u64,
+    domain_cache: &mut DomainCache,
+    dns_cache: &mut DnsResponseCache,
+    inflight_dns: &mut HashMap<DnsQueryKey, Vec<DnsWaiter>>,
+    udp_sessions: &mut HashMap<UdpSessionKey, UdpSessionHandle>,
+    net: &GuestNetConfig,
+    ctrl_tx: &mpsc::Sender<Vec<u8>>,
+    pending_ctrl: &mut VecDeque<Vec<u8>>,
+    guest_tx: &mpsc::Sender<Vec<u8>>,
+) {
+    match ev {
+        GatewayEvent::DnsReply {
+            key,
+            epoch,
+            raw_dns,
+            frame,
+        } => {
+            if epoch == dns_cfg_epoch {
+                if let Some(raw) = raw_dns.as_ref() {
+                    domain_cache.record_response(raw);
+                    dns_cache.insert(raw, Instant::now());
+                }
+            }
+            enqueue_ctrl(frame, ctrl_tx, pending_ctrl);
+            if let Some(k) = key {
+                if let Some(waiters) = inflight_dns.remove(&k) {
+                    send_waiter_replies(waiters, raw_dns.as_deref(), net, ctrl_tx, pending_ctrl);
+                }
+            }
+        }
+        GatewayEvent::DnsDone(key) => {
+            if let Some(waiters) = inflight_dns.remove(&key) {
+                send_waiter_replies(waiters, None, net, ctrl_tx, pending_ctrl);
+            }
+        }
+        GatewayEvent::GuestFrame(frame) => {
+            let _ = guest_tx.try_send(frame);
+        }
+        GatewayEvent::UdpSessionClosed(key) => {
+            udp_sessions.remove(&key);
+        }
+    }
 }
 
 fn enqueue_ctrl(
@@ -287,6 +373,7 @@ pub async fn run_bridge_engine(
     let mut sockets = SocketSet::new(Vec::with_capacity(64));
     let mut proxy_cfg = proxy_cfg_rx.borrow_and_update().clone();
     let mut domain_cache = DomainCache::new(DOMAIN_CACHE_CAP);
+    let mut dns_cache = DnsResponseCache::new(DNS_RESPONSE_CACHE_CAP);
     let mut fake_pool = FakeIpPool::new(FAKE_IP_POOL_CAP);
 
     let mut tcp_conns: HashMap<TcpTuple, TcpConnEntry> = HashMap::new();
@@ -295,39 +382,28 @@ pub async fn run_bridge_engine(
     let mut learned_guest_mac: Option<EthernetAddress> = None;
     let mut pending_ctrl: VecDeque<Vec<u8>> = VecDeque::with_capacity(16);
     let dns_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_DNS_QUERIES));
-    let mut inflight_dns: HashSet<DnsInflightKey> = HashSet::new();
+    let mut inflight_dns: HashMap<DnsQueryKey, Vec<DnsWaiter>> = HashMap::new();
+    let mut dns_cfg_epoch: u64 = 0;
 
     let wake = Arc::new(Notify::new());
     let (gw_event_tx, mut gw_event_rx) = mpsc::channel::<GatewayEvent>(256);
 
     loop {
-        // 1. Drain gateway-generated frames (DNS/UDP replies) and record A records BEFORE
+        // 1. Drain gateway-generated frames (DNS/UDP replies) and populate caches BEFORE
         // sending DNS frames to the guest so subsequent TCP SYNs never race DomainCache.
         while let Ok(ev) = gw_event_rx.try_recv() {
-            match ev {
-                GatewayEvent::DnsReply {
-                    raw_dns,
-                    inflight_key,
-                    frame,
-                } => {
-                    if let Some(key) = inflight_key {
-                        inflight_dns.remove(&key);
-                    }
-                    if let Some(raw) = raw_dns {
-                        domain_cache.record_response(&raw);
-                    }
-                    enqueue_ctrl(frame, &ctrl_tx, &mut pending_ctrl);
-                }
-                GatewayEvent::DnsDone(key) => {
-                    inflight_dns.remove(&key);
-                }
-                GatewayEvent::GuestFrame(frame) => {
-                    let _ = guest_tx.try_send(frame);
-                }
-                GatewayEvent::UdpSessionClosed(key) => {
-                    udp_sessions.remove(&key);
-                }
-            }
+            handle_gateway_event(
+                ev,
+                dns_cfg_epoch,
+                &mut domain_cache,
+                &mut dns_cache,
+                &mut inflight_dns,
+                &mut udp_sessions,
+                &net,
+                &ctrl_tx,
+                &mut pending_ctrl,
+                &guest_tx,
+            );
         }
         while let Some(frame) = pending_ctrl.pop_front() {
             match ctrl_tx.try_send(frame) {
@@ -372,6 +448,8 @@ pub async fn run_bridge_engine(
                         &mut seeded_neighbors,
                         &mut fake_pool,
                         &domain_cache,
+                        &mut dns_cache,
+                        dns_cfg_epoch,
                         &dns_sem,
                         &mut inflight_dns,
                         &ctrl_tx,
@@ -440,6 +518,11 @@ pub async fn run_bridge_engine(
                     break;
                 }
                 proxy_cfg = proxy_cfg_rx.borrow_and_update().clone();
+                dns_cfg_epoch = dns_cfg_epoch.wrapping_add(1);
+                dns_cache.clear();
+                for (_, waiters) in inflight_dns.drain() {
+                    send_waiter_replies(waiters, None, &net, &ctrl_tx, &mut pending_ctrl);
+                }
                 if proxy_cfg.reset_on_switch {
                     domain_cache.clear();
                     reset_all_proxied_connections(
@@ -472,6 +555,8 @@ pub async fn run_bridge_engine(
                             &mut seeded_neighbors,
                             &mut fake_pool,
                             &domain_cache,
+                            &mut dns_cache,
+                            dns_cfg_epoch,
                             &dns_sem,
                             &mut inflight_dns,
                             &ctrl_tx,
@@ -498,30 +583,18 @@ pub async fn run_bridge_engine(
                 }
             }
             Some(ev) = gw_event_rx.recv() => {
-                match ev {
-                    GatewayEvent::DnsReply {
-                        raw_dns,
-                        inflight_key,
-                        frame,
-                    } => {
-                        if let Some(key) = inflight_key {
-                            inflight_dns.remove(&key);
-                        }
-                        if let Some(raw) = raw_dns {
-                            domain_cache.record_response(&raw);
-                        }
-                        enqueue_ctrl(frame, &ctrl_tx, &mut pending_ctrl);
-                    }
-                    GatewayEvent::DnsDone(key) => {
-                        inflight_dns.remove(&key);
-                    }
-                    GatewayEvent::GuestFrame(frame) => {
-                        let _ = guest_tx.try_send(frame);
-                    }
-                    GatewayEvent::UdpSessionClosed(key) => {
-                        udp_sessions.remove(&key);
-                    }
-                }
+                handle_gateway_event(
+                    ev,
+                    dns_cfg_epoch,
+                    &mut domain_cache,
+                    &mut dns_cache,
+                    &mut inflight_dns,
+                    &mut udp_sessions,
+                    &net,
+                    &ctrl_tx,
+                    &mut pending_ctrl,
+                    &guest_tx,
+                );
             }
             _ = wake.notified() => {}
             _ = async {
@@ -559,8 +632,10 @@ fn process_guest_frame(
     seeded_neighbors: &mut HashMap<Ipv4Addr, (EthernetAddress, Instant)>,
     fake_pool: &mut FakeIpPool,
     domain_cache: &DomainCache,
+    dns_cache: &mut DnsResponseCache,
+    dns_cfg_epoch: u64,
     dns_sem: &Arc<Semaphore>,
-    inflight_dns: &mut HashSet<DnsInflightKey>,
+    inflight_dns: &mut HashMap<DnsQueryKey, Vec<DnsWaiter>>,
     ctrl_tx: &mpsc::Sender<Vec<u8>>,
     pending_ctrl: &mut VecDeque<Vec<u8>>,
     guest_tx: &mpsc::Sender<Vec<u8>>,
@@ -646,6 +721,8 @@ fn process_guest_frame(
                             udp.dst_port,
                             udp_pkt.payload(),
                             fake_pool,
+                            dns_cache,
+                            dns_cfg_epoch,
                             dns_sem,
                             inflight_dns,
                             ctrl_tx,
@@ -915,8 +992,10 @@ fn handle_dns_udp(
     dst_port: u16,
     dns_payload: &[u8],
     fake_pool: &mut FakeIpPool,
+    dns_cache: &mut DnsResponseCache,
+    dns_cfg_epoch: u64,
     dns_sem: &Arc<Semaphore>,
-    inflight_dns: &mut HashSet<DnsInflightKey>,
+    inflight_dns: &mut HashMap<DnsQueryKey, Vec<DnsWaiter>>,
     ctrl_tx: &mpsc::Sender<Vec<u8>>,
     pending_ctrl: &mut VecDeque<Vec<u8>>,
     gw_event_tx: &mpsc::Sender<GatewayEvent>,
@@ -938,13 +1017,50 @@ fn handle_dns_udp(
             }
         }
         DnsMode::ProxyTcp => {
-            let inflight_key = dns::parse_dns_query(dns_payload)
-                .map(|q| (q.id, q.qname.to_ascii_lowercase(), q.qtype));
-            if let Some(ref key) = inflight_key {
-                if inflight_dns.contains(key) {
+            let parsed = dns::parse_dns_query(dns_payload);
+            let inflight_key = if let Some(ref q) = parsed {
+                if !dns::is_safe_routable_domain(&q.qname) {
+                    if let Some(refused) = dns::build_refused(dns_payload) {
+                        if let Some(frame) = dns::build_dns_udp_reply_frame(
+                            guest_mac, net, src_ip, src_port, dst_ip, dst_port, &refused,
+                        ) {
+                            enqueue_ctrl(frame, ctrl_tx, pending_ctrl);
+                        }
+                    }
                     return;
                 }
-            }
+                if let Some(cached) = dns_cache.lookup(dns_payload, Instant::now()) {
+                    if let Some(frame) = dns::build_dns_udp_reply_frame(
+                        guest_mac, net, src_ip, src_port, dst_ip, dst_port, &cached,
+                    ) {
+                        enqueue_ctrl(frame, ctrl_tx, pending_ctrl);
+                    }
+                    return;
+                }
+                let key: DnsQueryKey = (q.qname.clone(), q.qtype, q.qclass);
+                if let Some(waiters) = inflight_dns.get_mut(&key) {
+                    let is_dup_tx = dns_payload.len() >= 2
+                        && waiters.iter().any(|w| {
+                            w.src_ip == src_ip
+                                && w.src_port == src_port
+                                && w.query.get(0..2) == dns_payload.get(0..2)
+                        });
+                    if !is_dup_tx && waiters.len() < MAX_DNS_WAITERS_PER_KEY {
+                        waiters.push(DnsWaiter {
+                            query: dns_payload.to_vec(),
+                            guest_mac,
+                            src_ip,
+                            src_port,
+                            dst_ip,
+                            dst_port,
+                        });
+                    }
+                    return;
+                }
+                Some(key)
+            } else {
+                None
+            };
             let Ok(permit) = Arc::clone(dns_sem).try_acquire_owned() else {
                 if let Some(servfail) = dns::build_servfail(dns_payload) {
                     if let Some(frame) = dns::build_dns_udp_reply_frame(
@@ -956,7 +1072,7 @@ fn handle_dns_udp(
                 return;
             };
             if let Some(ref key) = inflight_key {
-                inflight_dns.insert(key.clone());
+                inflight_dns.insert(key.clone(), Vec::new());
             }
             let query = dns_payload.to_vec();
             let cfg = proxy_cfg.clone();
@@ -978,8 +1094,9 @@ fn handle_dns_udp(
                             ) {
                                 let _ = tx
                                     .send(GatewayEvent::DnsReply {
+                                        key: inflight_key,
+                                        epoch: dns_cfg_epoch,
                                         raw_dns: Some(reply),
-                                        inflight_key,
                                         frame,
                                     })
                                     .await;
@@ -1003,8 +1120,9 @@ fn handle_dns_udp(
                             ) {
                                 let _ = tx
                                     .send(GatewayEvent::DnsReply {
+                                        key: inflight_key,
+                                        epoch: dns_cfg_epoch,
                                         raw_dns: None,
-                                        inflight_key,
                                         frame,
                                     })
                                     .await;
@@ -1831,7 +1949,7 @@ mod tests {
 
         if let TcpKind::LocalFakeDns {
             rx_buf, tx_queue, ..
-        } = &tcp_conns.get(&tuple).unwrap().kind
+        } = &tcp_conns.get_mut(&tuple).unwrap().kind
         {
             assert_eq!(tx_queue.len(), MAX_LOCAL_TCP_DNS_TX_QUEUE);
             assert!(
@@ -1841,5 +1959,184 @@ mod tests {
         } else {
             panic!("expected LocalFakeDns");
         }
+    }
+
+    fn build_test_dns_query(id: u16, domain: &str) -> Vec<u8> {
+        let mut q = Vec::new();
+        q.extend_from_slice(&id.to_be_bytes());
+        q.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        for label in domain.split('.') {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.push(0);
+        q.extend_from_slice(&dns::QTYPE_A.to_be_bytes());
+        q.extend_from_slice(&dns::QCLASS_IN.to_be_bytes());
+        q
+    }
+
+    #[test]
+    fn proxy_tcp_dns_refuses_blocked_domains_and_serves_cache_hits() {
+        let net = GuestNetConfig::default();
+        let proxy_cfg = ProxyConfig::default();
+        let guest_mac = EthernetAddress([0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]);
+        let mut fake_pool = FakeIpPool::new(32);
+        let mut dns_cache = DnsResponseCache::new(32);
+        let dns_sem = Arc::new(Semaphore::new(4));
+        let mut inflight_dns = HashMap::new();
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(16);
+        let mut pending_ctrl = VecDeque::new();
+        let (gw_tx, _gw_rx) = mpsc::channel(16);
+
+        // 1. Blocked local name gets immediate REFUSED without consuming an upstream permit.
+        let q_local = build_test_dns_query(0x1111, "localhost");
+        handle_dns_udp(
+            guest_mac,
+            &net,
+            &proxy_cfg,
+            Ipv4Addr::new(10, 77, 0, 2),
+            53001,
+            Ipv4Addr::new(1, 1, 1, 1),
+            DNS_PORT,
+            &q_local,
+            &mut fake_pool,
+            &mut dns_cache,
+            0,
+            &dns_sem,
+            &mut inflight_dns,
+            &ctrl_tx,
+            &mut pending_ctrl,
+            &gw_tx,
+        );
+        assert_eq!(dns_sem.available_permits(), 4);
+        assert!(inflight_dns.is_empty());
+        let refused_frame = ctrl_rx.try_recv().expect("immediate REFUSED reply");
+        assert_eq!(refused_frame[14 + 20 + 8 + 3] & 0x0F, 5);
+
+        // 2. Cache hit answers with caller TX ID without consuming an upstream permit.
+        let seed_q = build_test_dns_query(0x9999, "cached.example.com");
+        let seed_resp =
+            dns::build_ip_reply(&seed_q, Ipv4Addr::new(93, 184, 216, 34), 60).unwrap();
+        dns_cache.insert(&seed_resp, Instant::now());
+
+        let q_cached = build_test_dns_query(0x2222, "CACHED.Example.COM");
+        handle_dns_udp(
+            guest_mac,
+            &net,
+            &proxy_cfg,
+            Ipv4Addr::new(10, 77, 0, 2),
+            53002,
+            Ipv4Addr::new(1, 1, 1, 1),
+            DNS_PORT,
+            &q_cached,
+            &mut fake_pool,
+            &mut dns_cache,
+            0,
+            &dns_sem,
+            &mut inflight_dns,
+            &ctrl_tx,
+            &mut pending_ctrl,
+            &gw_tx,
+        );
+        assert_eq!(dns_sem.available_permits(), 4);
+        let hit_frame = ctrl_rx.try_recv().expect("immediate cached DNS reply");
+        let dns_off = 14 + 20 + 8;
+        assert_eq!(&hit_frame[dns_off..dns_off + 2], &0x2222u16.to_be_bytes());
+        assert_eq!(hit_frame[dns_off + 3] & 0x0F, 0);
+    }
+
+    #[tokio::test]
+    async fn proxy_tcp_dns_coalesces_concurrent_queries_across_tx_ids() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let net = GuestNetConfig::default();
+        let mut proxy_cfg = ProxyConfig::default();
+        proxy_cfg.host = "127.0.0.1".to_string();
+        proxy_cfg.port = addr.port();
+        proxy_cfg.connect_timeout_ms = 500;
+
+        let guest_mac = EthernetAddress([0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]);
+        let mut fake_pool = FakeIpPool::new(32);
+        let mut domain_cache = DomainCache::new(32);
+        let mut dns_cache = DnsResponseCache::new(32);
+        let dns_sem = Arc::new(Semaphore::new(4));
+        let mut inflight_dns = HashMap::new();
+        let mut udp_sessions = HashMap::new();
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(16);
+        let mut pending_ctrl = VecDeque::new();
+        let (gw_tx, _gw_rx) = mpsc::channel(16);
+        let (guest_tx, _guest_rx) = mpsc::channel(16);
+
+        let q1 = build_test_dns_query(0x1001, "coalesce.example.com");
+        let q2 = build_test_dns_query(0x1002, "Coalesce.Example.COM");
+
+        for (port, q) in [(53011u16, &q1), (53012u16, &q2)] {
+            handle_dns_udp(
+                guest_mac,
+                &net,
+                &proxy_cfg,
+                Ipv4Addr::new(10, 77, 0, 2),
+                port,
+                Ipv4Addr::new(1, 1, 1, 1),
+                DNS_PORT,
+                q,
+                &mut fake_pool,
+                &mut dns_cache,
+                1,
+                &dns_sem,
+                &mut inflight_dns,
+                &ctrl_tx,
+                &mut pending_ctrl,
+                &gw_tx,
+            );
+        }
+
+        // Only ONE upstream DNS task should be spawned, while the second TX ID waits cleanly.
+        assert_eq!(dns_sem.available_permits(), 3);
+        let key: DnsQueryKey = ("coalesce.example.com".to_string(), dns::QTYPE_A, dns::QCLASS_IN);
+        assert_eq!(inflight_dns.get(&key).map(Vec::len), Some(1));
+
+        let raw_resp = dns::build_ip_reply(&q1, Ipv4Addr::new(198, 51, 100, 7), 45).unwrap();
+        let primary_frame = dns::build_dns_udp_reply_frame(
+            guest_mac,
+            &net,
+            Ipv4Addr::new(10, 77, 0, 2),
+            53011,
+            Ipv4Addr::new(1, 1, 1, 1),
+            DNS_PORT,
+            &raw_resp,
+        )
+        .unwrap();
+
+        handle_gateway_event(
+            GatewayEvent::DnsReply {
+                key: Some(key.clone()),
+                epoch: 1,
+                raw_dns: Some(raw_resp),
+                frame: primary_frame,
+            },
+            1,
+            &mut domain_cache,
+            &mut dns_cache,
+            &mut inflight_dns,
+            &mut udp_sessions,
+            &net,
+            &ctrl_tx,
+            &mut pending_ctrl,
+            &guest_tx,
+        );
+
+        assert!(!inflight_dns.contains_key(&key));
+        let dns_off = 14 + 20 + 8;
+        let f1 = ctrl_rx.try_recv().expect("primary DNS reply");
+        let f2 = ctrl_rx.try_recv().expect("coalesced waiter DNS reply");
+        assert_eq!(&f1[dns_off..dns_off + 2], &0x1001u16.to_be_bytes());
+        assert_eq!(&f2[dns_off..dns_off + 2], &0x1002u16.to_be_bytes());
+        assert_eq!(
+            domain_cache.get(Ipv4Addr::new(198, 51, 100, 7)),
+            Some("coalesce.example.com")
+        );
+        assert!(dns_cache.lookup(&q2, Instant::now()).is_some());
     }
 }

@@ -1,7 +1,6 @@
 package proxybridge
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -178,6 +177,60 @@ func (b *Bridge) WaitConnected(ctx context.Context) error {
 	}
 }
 
+// SameRuntimeConfig reports whether two Config values share identical proxy,
+// DNS, and kill-switch runtime behavior.
+func SameRuntimeConfig(a, b Config) bool {
+	return a.Protocol == b.Protocol &&
+		a.Host == b.Host &&
+		a.Port == b.Port &&
+		a.Username == b.Username &&
+		a.Password == b.Password &&
+		a.EnableUDP == b.EnableUDP &&
+		a.DNSMode == b.DNSMode &&
+		a.DNSUpstream == b.DNSUpstream &&
+		a.BlockLAN == b.BlockLAN &&
+		a.ResetOnSwitch == b.ResetOnSwitch
+}
+
+// EnsureProxy verifies that the running bridge matches next, skipping any
+// control-line write when a healthy live sidecar already applies the exact same
+// runtime settings so connections are not reset unnecessarily.
+func (b *Bridge) EnsureProxy(next Config) error {
+	b.updateMu.Lock()
+	defer b.updateMu.Unlock()
+
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return net.ErrClosed
+	}
+	next = inheritLaunchFields(b.cfg, next)
+	validated, err := Validate(next)
+	if err != nil {
+		b.mu.Unlock()
+		return err
+	}
+	if b.stdin != nil && b.pendingCfg == nil && SameRuntimeConfig(b.cfg, validated) {
+		b.mu.Unlock()
+		return nil
+	}
+	b.mu.Unlock()
+	return b.updateProxyLocked(validated)
+}
+
+func inheritLaunchFields(base, next Config) Config {
+	next.SocketPath = base.SocketPath
+	next.VMDir = base.VMDir
+	next.QEMUPath = base.QEMUPath
+	next.AllowUnauthenticated = base.AllowUnauthenticated
+	next.DataRoot = base.DataRoot
+	next.Executable = base.Executable
+	if next.GuestMAC == "" {
+		next.GuestMAC = base.GuestMAC
+	}
+	return next
+}
+
 // UpdateProxy hot-switches upstream proxy/DNS settings over stdin without
 // restarting the sidecar or holding b.mu across pipe writes.
 func (b *Bridge) UpdateProxy(next Config) error {
@@ -189,20 +242,21 @@ func (b *Bridge) UpdateProxy(next Config) error {
 		b.mu.Unlock()
 		return net.ErrClosed
 	}
-	// Preserve immutable runtime paths and guest MAC bound at launch.
-	next.SocketPath = b.cfg.SocketPath
-	next.VMDir = b.cfg.VMDir
-	next.QEMUPath = b.cfg.QEMUPath
-	next.AllowUnauthenticated = b.cfg.AllowUnauthenticated
-	next.DataRoot = b.cfg.DataRoot
-	next.Executable = b.cfg.Executable
-	if next.GuestMAC == "" {
-		next.GuestMAC = b.cfg.GuestMAC
-	}
+	next = inheritLaunchFields(b.cfg, next)
 	validated, err := Validate(next)
 	if err != nil {
 		b.mu.Unlock()
 		return err
+	}
+	b.mu.Unlock()
+	return b.updateProxyLocked(validated)
+}
+
+func (b *Bridge) updateProxyLocked(validated Config) error {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return net.ErrClosed
 	}
 	line, err := marshalControlLine(validated)
 	if err != nil {
@@ -374,48 +428,33 @@ func (b *Bridge) startChildAndWaitReady(cfg Config) (*childHandle, error) {
 	if err != nil {
 		return nil, networkmsg.Error("proxy_bridge_start", err)
 	}
-	// Use io.Pipe for cmd.Stderr so os/exec waits for all stderr writes to finish
-	// before cmd.Wait returns, guaranteeing fatal lines are never truncated.
-	stderrR, stderrW := io.Pipe()
-	cmd.Stderr = stderrW
+	// Use a bounded in-memory io.Writer for cmd.Stderr so os/exec guarantees all
+	// stderr writes finish before cmd.Wait returns without io.Pipe backpressure.
+	readyCh := make(chan struct{})
+	stderrMon := &stderrLineMonitor{readyCh: readyCh, logFn: b.logFn}
+	cmd.Stderr = stderrMon
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
-		_ = stderrW.Close()
-		_ = stderrR.Close()
 		return nil, networkmsg.Error("proxy_bridge_start", err)
 	}
 
 	job, err := assignProcessToJob(cmd)
 	if err != nil {
 		_ = stdin.Close()
-		_ = stderrW.Close()
-		_ = stderrR.Close()
 		return nil, networkmsg.Error("proxy_bridge_start", err)
 	}
 
-	readyCh := make(chan struct{})
 	exitCh := make(chan error, 1)
-	pumpDone := make(chan struct{})
-	var errMu sync.Mutex
-	var lastStderr string
 	go func() {
-		defer close(pumpDone)
-		b.pumpStderr(stderrR, readyCh, &errMu, &lastStderr)
-	}()
-	go func() {
-		waitErr := cmd.Wait()
-		_ = stderrW.Close()
-		exitCh <- waitErr
+		exitCh <- cmd.Wait()
 	}()
 
 	if _, err := stdin.Write(line); err != nil {
 		gracefulShutdownChild(stdin, job, exitCh)
-		<-pumpDone
 		return nil, networkmsg.Error("proxy_bridge_start", err)
 	}
-	if err := b.waitUntilReady(cfg.SocketPath, readyCh, exitCh, pumpDone, &errMu, &lastStderr); err != nil {
+	if err := b.waitUntilReady(cfg.SocketPath, readyCh, exitCh, stderrMon); err != nil {
 		gracefulShutdownChild(stdin, job, exitCh)
-		<-pumpDone
 		return nil, err
 	}
 	return &childHandle{stdin: stdin, job: job, exitCh: exitCh}, nil
@@ -437,28 +476,72 @@ func assignProcessToJob(cmd *exec.Cmd) (*sidecarproc.SidecarJob, error) {
 	return job, nil
 }
 
-func (b *Bridge) pumpStderr(stderr io.ReadCloser, readyCh chan struct{}, errMu *sync.Mutex, lastStderr *string) {
-	defer func() { _ = stderr.Close() }()
-	var readyOnce sync.Once
-	scanner := bufio.NewScanner(stderr)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+const maxStderrMonitorLineBytes = 16 << 10
+
+type stderrLineMonitor struct {
+	mu         sync.Mutex
+	buf        []byte
+	lastStderr string
+	readyOnce  sync.Once
+	readyCh    chan struct{}
+	logFn      func(string)
+}
+
+func (m *stderrLineMonitor) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	var lines []string
+	m.mu.Lock()
+	for _, b := range p {
+		if b == '\n' {
+			line := strings.TrimSpace(string(m.buf))
+			m.buf = m.buf[:0]
+			if line != "" {
+				m.lastStderr = line
+				lines = append(lines, line)
+			}
 			continue
 		}
-		errMu.Lock()
-		*lastStderr = line
-		errMu.Unlock()
-		if strings.Contains(line, "listening on AF_UNIX") {
-			readyOnce.Do(func() { close(readyCh) })
+		if len(m.buf) < maxStderrMonitorLineBytes {
+			m.buf = append(m.buf, b)
 		}
-		if b.logFn != nil {
-			b.logFn(line)
+	}
+	m.mu.Unlock()
+	m.dispatchLines(lines)
+	return len(p), nil
+}
+
+func (m *stderrLineMonitor) Flush() string {
+	m.mu.Lock()
+	var tail string
+	if len(m.buf) > 0 {
+		tail = strings.TrimSpace(string(m.buf))
+		m.buf = m.buf[:0]
+		if tail != "" {
+			m.lastStderr = tail
+		}
+	}
+	last := m.lastStderr
+	m.mu.Unlock()
+	if tail != "" {
+		m.dispatchLines([]string{tail})
+	}
+	return last
+}
+
+func (m *stderrLineMonitor) dispatchLines(lines []string) {
+	for _, line := range lines {
+		if strings.Contains(line, "listening on AF_UNIX") {
+			m.readyOnce.Do(func() { close(m.readyCh) })
+		}
+		if m.logFn != nil {
+			m.logFn(line)
 		}
 	}
 }
 
-func (b *Bridge) waitUntilReady(socketPath string, readyCh <-chan struct{}, exitCh <-chan error, pumpDone <-chan struct{}, errMu *sync.Mutex, lastStderr *string) error {
+func (b *Bridge) waitUntilReady(socketPath string, readyCh <-chan struct{}, exitCh <-chan error, stderrMon *stderrLineMonitor) error {
 	deadline := time.NewTimer(startupReadyTimeout)
 	defer deadline.Stop()
 
@@ -472,12 +555,7 @@ func (b *Bridge) waitUntilReady(socketPath string, readyCh <-chan struct{}, exit
 			}
 			return networkmsg.Error("proxy_bridge_start", os.ErrNotExist)
 		case exitErr := <-exitCh:
-			if pumpDone != nil {
-				<-pumpDone
-			}
-			errMu.Lock()
-			msg := *lastStderr
-			errMu.Unlock()
+			msg := stderrMon.Flush()
 			if msg != "" {
 				return networkmsg.Error("proxy_bridge_start", fmt.Errorf("%w: %s", exitErr, msg))
 			}

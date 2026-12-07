@@ -182,15 +182,20 @@ func isRegularFile(path string) bool {
 	return err == nil && !st.IsDir()
 }
 
-// ResolveExecutable locates a user-overridden binary, extracts the bundled
-// compressed reims-proxy-bridge binary into the cache directory on demand, or
-// falls back to PATH lookup.
+// ResolveExecutable locates a user-overridden binary, extracts and SHA-256
+// verifies the bundled reims-proxy-bridge binary into the cache directory, or
+// falls back to explicit local paths / PATH when no embedded binary is bundled.
 func ResolveExecutable(dataRoot string) (string, error) {
 	if env := strings.TrimSpace(os.Getenv(EnvExecutable)); env != "" {
 		if isRegularFile(env) {
 			return env, nil
 		}
 		return "", networkmsg.Error("proxy_bridge_missing", os.ErrNotExist)
+	}
+	if extracted, ok, err := materializeEmbeddedExecutable(dataRoot); err != nil {
+		return "", networkmsg.Error("proxy_bridge_missing", err)
+	} else if ok {
+		return extracted, nil
 	}
 	name := executableFileName()
 	var candidates []string
@@ -205,9 +210,9 @@ func ResolveExecutable(dataRoot string) (string, error) {
 		selfDir := filepath.Dir(self)
 		candidates = append(candidates,
 			filepath.Join(selfDir, "proxy-bridge", name),
-			filepath.Join(selfDir, name),
 			filepath.Join(selfDir, "bin", name),
 			filepath.Join(selfDir, "tools", name),
+			filepath.Join(selfDir, name),
 		)
 	}
 	for _, cand := range candidates {
@@ -215,18 +220,18 @@ func ResolveExecutable(dataRoot string) (string, error) {
 			return cand, nil
 		}
 	}
-	if extracted, ok, err := materializeEmbeddedExecutable(dataRoot); err != nil {
-		return "", networkmsg.Error("proxy_bridge_missing", err)
-	} else if ok {
-		return extracted, nil
-	}
 	if found, err := exec.LookPath(name); err == nil && isRegularFile(found) {
 		return found, nil
 	}
 	return "", networkmsg.Error("proxy_bridge_missing", os.ErrNotExist)
 }
 
-var embedExtractMu sync.Mutex
+var (
+	embedExtractMu    sync.Mutex
+	embedPlainSumOnce sync.Once
+	embedPlainSum     [32]byte
+	embedPlainSumErr  error
+)
 
 func embeddedCacheDir(dataRoot string) string {
 	if trimmed := strings.TrimSpace(dataRoot); trimmed != "" {
@@ -259,6 +264,33 @@ func gunzipEmbedded(gz []byte) ([]byte, error) {
 	return plain, nil
 }
 
+func embeddedPlainDigest() ([32]byte, error) {
+	embedPlainSumOnce.Do(func() {
+		plain, err := gunzipEmbedded(embeddedBridgeGzip)
+		if err != nil {
+			embedPlainSumErr = err
+			return
+		}
+		embedPlainSum = sha256.Sum256(plain)
+	})
+	return embedPlainSum, embedPlainSumErr
+}
+
+func fileMatchesSHA256(path string, want [32]byte) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return false
+	}
+	var got [32]byte
+	copy(got[:], h.Sum(nil))
+	return got == want
+}
+
 func materializeEmbeddedExecutable(dataRoot string) (string, bool, error) {
 	if len(embeddedBridgeGzip) == 0 {
 		return "", false, nil
@@ -266,14 +298,22 @@ func materializeEmbeddedExecutable(dataRoot string) (string, bool, error) {
 	embedExtractMu.Lock()
 	defer embedExtractMu.Unlock()
 
-	sum := sha256.Sum256(embeddedBridgeGzip)
-	tag := hex.EncodeToString(sum[:6])
+	wantSum, err := embeddedPlainDigest()
+	if err != nil {
+		return "", false, err
+	}
+	gzSum := sha256.Sum256(embeddedBridgeGzip)
+	tag := hex.EncodeToString(gzSum[:6])
 	cacheDir := embeddedCacheDir(dataRoot)
 	ext := filepath.Ext(executableFileName())
 	target := filepath.Join(cacheDir, "reims-proxy-bridge-"+tag+ext)
 
 	if st, err := os.Stat(target); err == nil && !st.IsDir() {
-		if wantSize, ok := gzipExpectedSize(embeddedBridgeGzip); !ok || st.Size() == wantSize {
+		sizeOK := true
+		if wantSize, ok := gzipExpectedSize(embeddedBridgeGzip); ok {
+			sizeOK = st.Size() == wantSize
+		}
+		if sizeOK && fileMatchesSHA256(target, wantSum) {
 			return target, true, nil
 		}
 	}

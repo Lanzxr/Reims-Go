@@ -751,16 +751,7 @@ func settingInt(raw any) (int, bool) {
 }
 
 func sameProxyRuntimeConfig(a, b proxybridge.Config) bool {
-	return a.Protocol == b.Protocol &&
-		a.Host == b.Host &&
-		a.Port == b.Port &&
-		a.Username == b.Username &&
-		a.Password == b.Password &&
-		a.EnableUDP == b.EnableUDP &&
-		a.DNSMode == b.DNSMode &&
-		a.DNSUpstream == b.DNSUpstream &&
-		a.BlockLAN == b.BlockLAN &&
-		a.ResetOnSwitch == b.ResetOnSwitch
+	return proxybridge.SameRuntimeConfig(a, b)
 }
 
 func (a *App) proxyBridgeConfigForVM(name, vmDir, mac, sockPath string) (proxybridge.Config, error) {
@@ -815,7 +806,7 @@ func (a *App) proxyBridgeConfigForVM(name, vmDir, mac, sockPath string) (proxybr
 			cfg.ResetOnSwitch = b
 		}
 		pw, pwErr := mgr.SecretSetting(builtin.IDProxyBridge, vmKey, "password")
-		if errors.Is(pwErr, plugin.ErrSecretEmpty) && vmKey != "" {
+		if errors.Is(pwErr, plugin.ErrSecretEmpty) && vmKey != "" && !mgr.HasSettingOverride(builtin.IDProxyBridge, vmKey, "password") {
 			pw, pwErr = mgr.SecretSetting(builtin.IDProxyBridge, "", "password")
 		}
 		if errors.Is(pwErr, plugin.ErrSecretEmpty) {
@@ -855,7 +846,7 @@ func (a *App) ensureProxyBridge(d reims.VMDetail, mac, socketPath string) (*prox
 			exCfg.QEMUPath == cfg.QEMUPath &&
 			exCfg.GuestMAC == cfg.GuestMAC {
 			a.proxyMu.Unlock()
-			if err := existing.UpdateProxy(cfg); err != nil {
+			if err := existing.EnsureProxy(cfg); err != nil {
 				return nil, err
 			}
 			return existing, nil

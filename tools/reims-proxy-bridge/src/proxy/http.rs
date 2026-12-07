@@ -14,9 +14,9 @@ pub async fn handshake_connect(
     target: &TargetAddr,
 ) -> Result<Vec<u8>, ProxyError> {
     let target_str = target.host_port_string();
-    if target_str.contains('\r') || target_str.contains('\n') {
+    if target_str.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(ProxyError::InvalidTarget(
-            "target host contains illegal CR/LF characters".to_string(),
+            "target host contains illegal whitespace or control characters".to_string(),
         ));
     }
 
@@ -29,10 +29,9 @@ pub async fn handshake_connect(
     if cfg.username.is_some() || cfg.password.is_some() {
         let user = cfg.username.as_deref().unwrap_or_default();
         let pass = cfg.password.as_deref().unwrap_or_default();
-        if user.contains('\r') || user.contains('\n') || pass.contains('\r') || pass.contains('\n')
-        {
+        if user.chars().any(char::is_control) || pass.chars().any(char::is_control) {
             return Err(ProxyError::AuthFailed(
-                "HTTP proxy credentials contain illegal CR/LF characters".to_string(),
+                "HTTP proxy credentials contain illegal control characters".to_string(),
             ));
         }
         let encoded = encode_base64(&format!("{user}:{pass}").into_bytes());
@@ -197,5 +196,33 @@ mod tests {
         tunnel.read_to_string(&mut received).await.unwrap();
         assert_eq!(received, "early-bytes!");
         server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn http_connect_rejects_header_and_whitespace_injection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_cfg = ProxyConfig {
+            protocol: ProxyProtocol::Http,
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            ..ProxyConfig::default()
+        };
+
+        for bad_host in ["evil.com HTTP/1.1\r\n", "evil.com\tbar", "evil.com foo"] {
+            let Err(err) = connect_via_proxy(&base_cfg, &TargetAddr::Domain(bad_host.into(), 443)).await else {
+                panic!("expected InvalidTarget error for {bad_host:?}");
+            };
+            assert!(matches!(err, ProxyError::InvalidTarget(_)));
+        }
+
+        let mut bad_auth_cfg = base_cfg.clone();
+        bad_auth_cfg.username = Some("alice\r\nX-Inject: 1".into());
+        let Err(err) =
+            connect_via_proxy(&bad_auth_cfg, &TargetAddr::Domain("example.com".into(), 443)).await
+        else {
+            panic!("expected AuthFailed error");
+        };
+        assert!(matches!(err, ProxyError::AuthFailed(_)));
     }
 }

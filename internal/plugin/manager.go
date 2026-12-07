@@ -1304,6 +1304,29 @@ func (m *Manager) SetSettings(pluginID, vmName string, values map[string]any) er
 	return err
 }
 
+// HasSettingOverride reports whether vmName has an explicit per-VM entry for
+// key, including an explicitly cleared empty string.
+func (m *Manager) HasSettingOverride(pluginID, vmName, key string) bool {
+	if vmName == "" {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.state == nil {
+		return false
+	}
+	record := m.state.Plugins[pluginID]
+	if record == nil {
+		return false
+	}
+	values := record.VMSettings[vmName]
+	if values == nil {
+		return false
+	}
+	_, ok := values[key]
+	return ok
+}
+
 // SecretSetting decrypts a DPAPI-protected setting only for host-owned use.
 // The caller must never return the plaintext to a plugin or frontend.
 func (m *Manager) SecretSetting(pluginID, vmName, key string) (string, error) {

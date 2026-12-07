@@ -795,7 +795,7 @@ export const SettingsModal: React.FC<Props> = ({ locale, detail, driverID, stats
       </SetGroup>
       <DriveShareSection locale={locale} detail={detail} state={drives} toolsVersion={toolsVersion} />
       <SharedFolderSection locale={locale} detail={detail} state={folders} toolsVersion={toolsVersion} />
-      <VMNetworkSettings name={detail.name} locale={locale} running={running} disabled={busy} stagedDirty={changed.length > 0} onBusy={setBusy} onSaved={onSaved} />
+      <VMNetworkSettings name={detail.name} locale={locale} running={running} disabled={busy} stagedDirty={changed.length > 0} pluginRefresh={plugins.saveTick} onBusy={setBusy} onSaved={onSaved} />
       {detail.network_mode === 'proxy' && <VMPluginGroup locale={locale} group="network" state={plugins} />}
       <SetGroup>
         <SetRow

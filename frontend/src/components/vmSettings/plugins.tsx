@@ -9,6 +9,7 @@ const SchemaForm = lazy(() => import('../SchemaForm').then((m) => ({ default: m.
 export function useVMPluginSettings(vmKey: string, onError: (message: string) => void) {
   const [vmPlugins, setVmPlugins] = useState<PluginInfo[]>([])
   const [vmPluginVals, setVmPluginVals] = useState<Record<string, Record<string, unknown>>>({})
+  const [saveTick, setSaveTick] = useState(0)
   const vmPluginSettingsSaveQueues = useRef(new Map<string, Promise<void>>())
 
   useEffect(() => {
@@ -30,7 +31,10 @@ export function useVMPluginSettings(vmKey: string, onError: (message: string) =>
     const previous = vmPluginSettingsSaveQueues.current.get(queueKey) ?? Promise.resolve()
     const save = previous.catch((error) => {
       console.warn('[settings] previous plugin save failed:', error)
-    }).then(() => api.SetPluginSettings(pluginID, vmKey, patch))
+    }).then(async () => {
+      await api.SetPluginSettings(pluginID, vmKey, patch)
+      setSaveTick((n) => n + 1)
+    })
     vmPluginSettingsSaveQueues.current.set(queueKey, save)
     void save.catch((e) => onError(parseAppError(e).summary)).finally(() => {
       if (vmPluginSettingsSaveQueues.current.get(queueKey) === save) {
@@ -39,7 +43,7 @@ export function useVMPluginSettings(vmKey: string, onError: (message: string) =>
     })
   }
 
-  return { vmPlugins, vmPluginVals, updateVMPluginSetting }
+  return { vmPlugins, vmPluginVals, saveTick, updateVMPluginSetting }
 }
 
 export const VMPluginGroup: React.FC<{ locale: Locale; group: string; state: ReturnType<typeof useVMPluginSettings> }> = ({ locale, group, state }) => {

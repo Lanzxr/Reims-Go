@@ -36,13 +36,7 @@ func (a *App) createVMFlow(opts reims.CreateOpts, connectedDisplays func() []hos
 	if issues := a.ValidateCreate(opts); len(issues) > 0 {
 		return fmt.Errorf("%s", issues[0].Message)
 	}
-	if opts.NetworkMode != "" {
-		enabled := opts.NetworkMode != "off"
-		opts.Network = &enabled
-	}
-	if opts.NetworkMode == "bridge" {
-		opts.SSHPort = 0
-	}
+	opts = normalizeCreateNetworkOpts(opts)
 	cfgCopy := a.runtimeConfig()
 	active, err := rt.ResolveActive(&cfgCopy)
 	if err != nil {
@@ -271,6 +265,17 @@ func (a *App) createVMFlow(opts reims.CreateOpts, connectedDisplays func() []hos
 		return a.StartVM(driver.BuiltinReimsMacOSDriverID, opts.Name)
 	}
 	return nil
+}
+
+func normalizeCreateNetworkOpts(opts reims.CreateOpts) reims.CreateOpts {
+	if opts.NetworkMode != "" {
+		enabled := opts.NetworkMode == "nat"
+		opts.Network = &enabled
+	}
+	if opts.NetworkMode == "off" || opts.NetworkMode == "bridge" || opts.NetworkMode == "proxy" {
+		opts.SSHPort = 0
+	}
+	return opts
 }
 
 func createInstallerTarget(opts reims.CreateOpts) (kind, version string) {

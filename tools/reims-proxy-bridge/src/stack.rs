@@ -921,7 +921,7 @@ fn handle_dns_udp(
     match proxy_cfg.dns_mode {
         DnsMode::FakeIp => {
             if let Some(reply_payload) = fake_pool.answer_query(dns_payload) {
-                let frame = dns::build_dns_udp_reply_frame(
+                if let Some(frame) = dns::build_dns_udp_reply_frame(
                     guest_mac,
                     net,
                     src_ip,
@@ -929,8 +929,9 @@ fn handle_dns_udp(
                     dst_ip,
                     dst_port,
                     &reply_payload,
-                );
-                enqueue_ctrl(frame, ctrl_tx, pending_ctrl);
+                ) {
+                    enqueue_ctrl(frame, ctrl_tx, pending_ctrl);
+                }
             }
         }
         DnsMode::ProxyTcp => {
@@ -943,10 +944,11 @@ fn handle_dns_udp(
             }
             let Ok(permit) = Arc::clone(dns_sem).try_acquire_owned() else {
                 if let Some(servfail) = dns::build_servfail(dns_payload) {
-                    let frame = dns::build_dns_udp_reply_frame(
+                    if let Some(frame) = dns::build_dns_udp_reply_frame(
                         guest_mac, net, src_ip, src_port, dst_ip, dst_port, &servfail,
-                    );
-                    enqueue_ctrl(frame, ctrl_tx, pending_ctrl);
+                    ) {
+                        enqueue_ctrl(frame, ctrl_tx, pending_ctrl);
+                    }
                 }
                 return;
             };
@@ -961,20 +963,33 @@ fn handle_dns_udp(
                 let _permit = permit;
                 match dns::resolve_dns_via_proxy(&query, &cfg).await {
                     Ok(reply) => {
-                        let frame = dns::build_dns_udp_reply_frame(
-                            guest_mac, &net_cloned, src_ip, src_port, dst_ip, dst_port, &reply,
-                        );
-                        let _ = tx
-                            .send(GatewayEvent::DnsReply {
-                                raw_dns: Some(reply),
-                                inflight_key,
-                                frame,
-                            })
-                            .await;
+                        let udp_payload = if reply.len() > dns::MAX_UDP_DNS_REPLY_LEN {
+                            dns::build_truncated_reply(&reply)
+                                .or_else(|| dns::build_servfail(&query))
+                        } else {
+                            Some(reply.clone())
+                        };
+                        if let Some(payload) = udp_payload {
+                            if let Some(frame) = dns::build_dns_udp_reply_frame(
+                                guest_mac, &net_cloned, src_ip, src_port, dst_ip, dst_port, &payload,
+                            ) {
+                                let _ = tx
+                                    .send(GatewayEvent::DnsReply {
+                                        raw_dns: Some(reply),
+                                        inflight_key,
+                                        frame,
+                                    })
+                                    .await;
+                                return;
+                            }
+                        }
+                        if let Some(key) = inflight_key {
+                            let _ = tx.send(GatewayEvent::DnsDone(key)).await;
+                        }
                     }
                     Err(_) => {
                         if let Some(servfail) = dns::build_servfail(&query) {
-                            let frame = dns::build_dns_udp_reply_frame(
+                            if let Some(frame) = dns::build_dns_udp_reply_frame(
                                 guest_mac,
                                 &net_cloned,
                                 src_ip,
@@ -982,15 +997,18 @@ fn handle_dns_udp(
                                 dst_ip,
                                 dst_port,
                                 &servfail,
-                            );
-                            let _ = tx
-                                .send(GatewayEvent::DnsReply {
-                                    raw_dns: None,
-                                    inflight_key,
-                                    frame,
-                                })
-                                .await;
-                        } else if let Some(key) = inflight_key {
+                            ) {
+                                let _ = tx
+                                    .send(GatewayEvent::DnsReply {
+                                        raw_dns: None,
+                                        inflight_key,
+                                        frame,
+                                    })
+                                    .await;
+                                return;
+                            }
+                        }
+                        if let Some(key) = inflight_key {
                             let _ = tx.send(GatewayEvent::DnsDone(key)).await;
                         }
                     }
@@ -1081,7 +1099,7 @@ fn handle_proxied_udp(
                                 }
                             };
                             let remote_port = remote_src.port();
-                            let frame = dns::build_udp_reply_frame(
+                            if let Some(frame) = dns::build_udp_reply_frame(
                                 gw_mac,
                                 guest_mac,
                                 spoof_src_ip,
@@ -1089,9 +1107,10 @@ fn handle_proxied_udp(
                                 src_ip,
                                 src_port,
                                 &recv_buf[..len],
-                            );
-                            if reply_tx.send(GatewayEvent::GuestFrame(frame)).await.is_err() {
-                                break;
+                            ) {
+                                if reply_tx.send(GatewayEvent::GuestFrame(frame)).await.is_err() {
+                                    break;
+                                }
                             }
                         }
                         Err(_) => break,
@@ -1218,7 +1237,7 @@ async fn run_tcp_proxy_relay(
     let (mut reader, mut writer) = tokio::io::split(stream);
 
     let wake_read = Arc::clone(&wake);
-    let up_to_guest = tokio::spawn(async move {
+    let up_to_guest = async move {
         let mut buf = vec![0u8; RELAY_CHUNK_BYTES];
         loop {
             match reader.read(&mut buf).await {
@@ -1244,9 +1263,9 @@ async fn run_tcp_proxy_relay(
                 }
             }
         }
-    });
+    };
 
-    let guest_to_up = tokio::spawn(async move {
+    let guest_to_up = async move {
         while let Some(chunk) = to_proxy_rx.recv().await {
             // Notify engine so it can drain more from smoltcp rx_buffer if it was backpressured.
             wake.notify_one();
@@ -1255,7 +1274,7 @@ async fn run_tcp_proxy_relay(
             }
         }
         let _ = writer.shutdown().await;
-    });
+    };
 
     let _ = tokio::join!(up_to_guest, guest_to_up);
 }

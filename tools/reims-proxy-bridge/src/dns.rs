@@ -1,4 +1,5 @@
 use crate::config::{DnsMode, GuestNetConfig, ProxyConfig};
+use crate::frame::MAX_ETH_FRAME_LEN;
 use crate::proxy::{connect_via_proxy, ProxyError, TargetAddr};
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{
@@ -14,6 +15,12 @@ pub const QTYPE_A: u16 = 1;
 pub const QTYPE_AAAA: u16 = 28;
 pub const QCLASS_IN: u16 = 1;
 const MAX_TCP_DNS_MSG_LEN: usize = 16_384;
+const MAX_DNS_WIRE_NAME_LEN: usize = 255;
+const MAX_DNS_PRESENTATION_LEN: usize = 253;
+/// Max UDP payload that fits inside an Ethernet II + IPv4 + UDP frame without exceeding `MAX_ETH_FRAME_LEN`.
+pub const MAX_UDP_PAYLOAD_LEN: usize = MAX_ETH_FRAME_LEN - 14 - 20 - 8;
+/// Standard unfragmented 1500-MTU Ethernet+IPv4+UDP payload limit for UDP DNS replies.
+pub const MAX_UDP_DNS_REPLY_LEN: usize = 1472;
 const FAKE_IP_DEFAULT_TTL: u32 = 15;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +67,9 @@ pub fn parse_dns_query(packet: &[u8]) -> Option<DnsQuestion> {
 /// Build an IPv4 `A` response for `query` copying only its header + first question.
 pub fn build_ip_reply(query: &[u8], ip: Ipv4Addr, ttl: u32) -> Option<Vec<u8>> {
     let q = parse_dns_query(query)?;
+    if q.question_end > MAX_UDP_DNS_REPLY_LEN.saturating_sub(16) {
+        return None;
+    }
     let rd = query[2] & 0x01;
     let mut out = Vec::with_capacity(q.question_end + 16);
     out.extend_from_slice(&query[..q.question_end]);
@@ -85,6 +95,9 @@ pub fn build_ip_reply(query: &[u8], ip: Ipv4Addr, ttl: u32) -> Option<Vec<u8>> {
 /// Build a NODATA (`NOERROR`, `ANCOUNT = 0`) reply, used for `AAAA` in `fake_ip` mode.
 pub fn build_empty_noerror(query: &[u8]) -> Option<Vec<u8>> {
     let q = parse_dns_query(query)?;
+    if q.question_end > MAX_UDP_DNS_REPLY_LEN {
+        return None;
+    }
     let rd = query[2] & 0x01;
     let mut out = query[..q.question_end].to_vec();
     out[2] = 0x80 | (query[2] & 0x78) | rd;
@@ -94,14 +107,59 @@ pub fn build_empty_noerror(query: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Build a `REFUSED` (`RCODE = 5`) reply for blocked domains (e.g., `localhost` or IP literals).
+pub fn build_refused(query: &[u8]) -> Option<Vec<u8>> {
+    let q = parse_dns_query(query)?;
+    if q.question_end > MAX_UDP_DNS_REPLY_LEN {
+        return None;
+    }
+    let rd = query[2] & 0x01;
+    let mut out = query[..q.question_end].to_vec();
+    out[2] = 0x80 | (query[2] & 0x78) | rd;
+    out[3] = 0x85; // RA=1, RCODE=5 (REFUSED)
+    out[4..6].copy_from_slice(&1u16.to_be_bytes());
+    out[6..12].fill(0);
+    Some(out)
+}
+
 /// Build a `SERVFAIL` (`RCODE = 2`) reply when upstream proxy DNS fails (never leak to host DNS).
 pub fn build_servfail(query: &[u8]) -> Option<Vec<u8>> {
     let q = parse_dns_query(query)?;
+    if q.question_end > MAX_UDP_DNS_REPLY_LEN {
+        return None;
+    }
     let rd = query[2] & 0x01;
     let mut out = query[..q.question_end].to_vec();
     out[2] = 0x80 | (query[2] & 0x78) | rd;
     out[3] = 0x82; // RA=1, RCODE=2 (SERVFAIL)
     out[4..6].copy_from_slice(&1u16.to_be_bytes());
+    out[6..12].fill(0);
+    Some(out)
+}
+
+/// Build a minimal `TC=1` truncated reply when a proxied TCP DNS response
+/// exceeds the unfragmented UDP DNS limit so the guest retries via TCP/53.
+pub fn build_truncated_reply(response: &[u8]) -> Option<Vec<u8>> {
+    if response.len() < 12 {
+        return None;
+    }
+    let mut out = if let Some((_, next)) = read_dns_name(response, 12) {
+        let qend = next + 4;
+        if qend <= response.len() && qend <= MAX_UDP_DNS_REPLY_LEN {
+            let mut v = response[..qend].to_vec();
+            v[4..6].copy_from_slice(&1u16.to_be_bytes());
+            v
+        } else {
+            let mut v = response[..12].to_vec();
+            v[4..6].fill(0);
+            v
+        }
+    } else {
+        let mut v = response[..12].to_vec();
+        v[4..6].fill(0);
+        v
+    };
+    out[2] |= 0x82; // QR=1, TC=1
     out[6..12].fill(0);
     Some(out)
 }
@@ -170,6 +228,7 @@ fn read_dns_name(packet: &[u8], start: usize) -> Option<(String, usize)> {
     let mut pos = start;
     let mut end_pos = None;
     let mut jumps = 0u8;
+    let mut wire_octets = 0usize;
 
     loop {
         if pos >= packet.len() {
@@ -195,19 +254,72 @@ fn read_dns_name(packet: &[u8], start: usize) -> Option<(String, usize)> {
             return None;
         }
         if len_byte == 0 {
+            if wire_octets + 1 > MAX_DNS_WIRE_NAME_LEN {
+                return None;
+            }
             let next = end_pos.unwrap_or(pos + 1);
-            return Some((labels.join("."), next));
+            let joined = labels.join(".");
+            if joined.len() > MAX_DNS_PRESENTATION_LEN {
+                return None;
+            }
+            return Some((joined, next));
         }
         let l = len_byte as usize;
+        wire_octets = wire_octets.checked_add(1 + l)?;
+        if wire_octets + 1 > MAX_DNS_WIRE_NAME_LEN {
+            return None;
+        }
         let label_start = pos + 1;
         let label_end = label_start + l;
         if label_end > packet.len() {
             return None;
         }
-        let label = std::str::from_utf8(&packet[label_start..label_end]).ok()?;
+        let raw_label = &packet[label_start..label_end];
+        if raw_label
+            .iter()
+            .any(|b| *b == 0 || b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return None;
+        }
+        let label = std::str::from_utf8(raw_label).ok()?;
         labels.push(label.to_ascii_lowercase());
         pos = label_end;
     }
+}
+
+/// Validates that `domain` is a safe RFC 1035/1123 routable hostname (not an IP
+/// literal, `localhost`, `.localhost`, or control/whitespace-smuggled string).
+pub fn is_safe_routable_domain(domain: &str) -> bool {
+    let trimmed = domain.trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > MAX_DNS_PRESENTATION_LEN {
+        return false;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if unbracketed.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return false;
+    }
+    for label in lower.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,7 +350,7 @@ impl DomainCache {
     }
 
     pub fn insert(&mut self, ip: Ipv4Addr, domain: String) {
-        if domain.is_empty() {
+        if !is_safe_routable_domain(&domain) {
             return;
         }
         if let Some(existing) = self.map.get_mut(&ip) {
@@ -343,11 +455,14 @@ impl FakeIpPool {
     }
 
     /// Answer a DNS query immediately with a synthetic IP (for `A`), empty NOERROR (for `AAAA`),
-    /// or `SERVFAIL` for unsupported query types.
+    /// `REFUSED` for blocked local/IP-literal domains, or `SERVFAIL` for unsupported query types.
     pub fn answer_query(&mut self, query: &[u8]) -> Option<Vec<u8>> {
         let q = parse_dns_query(query)?;
+        if q.qclass == QCLASS_IN && matches!(q.qtype, QTYPE_A | QTYPE_AAAA) && !is_safe_routable_domain(&q.qname) {
+            return build_refused(query);
+        }
         match (q.qclass, q.qtype) {
-            (QCLASS_IN, QTYPE_A) if !q.qname.is_empty() => {
+            (QCLASS_IN, QTYPE_A) => {
                 let ip = self.allocate(&q.qname);
                 build_ip_reply(query, ip, FAKE_IP_DEFAULT_TTL)
             }
@@ -367,11 +482,15 @@ pub fn resolve_target(
     domain_cache: &DomainCache,
 ) -> TargetAddr {
     if let Some(domain) = fake_pool.lookup(dst_ip) {
-        return TargetAddr::Domain(domain.to_string(), dst_port);
+        if is_safe_routable_domain(domain) {
+            return TargetAddr::Domain(domain.to_string(), dst_port);
+        }
     }
     if dns_mode == DnsMode::ProxyTcp {
         if let Some(domain) = domain_cache.get(dst_ip) {
-            return TargetAddr::Domain(domain.to_string(), dst_port);
+            if is_safe_routable_domain(domain) {
+                return TargetAddr::Domain(domain.to_string(), dst_port);
+            }
         }
     }
     TargetAddr::Ip(SocketAddr::new(IpAddr::V4(dst_ip), dst_port))
@@ -416,7 +535,7 @@ pub fn build_dns_udp_reply_frame(
     src_ip: Ipv4Addr,
     src_port: u16,
     dns_payload: &[u8],
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
     build_udp_reply_frame(
         net.gateway_mac,
         guest_mac,
@@ -428,7 +547,8 @@ pub fn build_dns_udp_reply_frame(
     )
 }
 
-/// Build an arbitrary Ethernet + IPv4 + UDP frame destined for the guest.
+/// Build an arbitrary Ethernet + IPv4 + UDP frame destined for the guest, returning
+/// `None` if `payload` exceeds `MAX_UDP_PAYLOAD_LEN`.
 pub fn build_udp_reply_frame(
     gateway_mac: [u8; 6],
     guest_mac: EthernetAddress,
@@ -437,7 +557,10 @@ pub fn build_udp_reply_frame(
     dst_ip: Ipv4Addr,
     dst_port: u16,
     payload: &[u8],
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
+    if payload.len() > MAX_UDP_PAYLOAD_LEN {
+        return None;
+    }
     let udp_repr = UdpRepr { src_port, dst_port };
     let udp_len = udp_repr.header_len() + payload.len();
     let ip_repr = Ipv4Repr {
@@ -453,7 +576,11 @@ pub fn build_udp_reply_frame(
         ethertype: EthernetProtocol::Ipv4,
     };
 
-    let mut frame = vec![0u8; eth_repr.buffer_len() + ip_repr.buffer_len() + udp_len];
+    let total_len = eth_repr.buffer_len() + ip_repr.buffer_len() + udp_len;
+    if total_len > MAX_ETH_FRAME_LEN {
+        return None;
+    }
+    let mut frame = vec![0u8; total_len];
     let caps = ChecksumCapabilities::default();
     let mut eth_pkt = EthernetFrame::new_unchecked(&mut frame);
     eth_repr.emit(&mut eth_pkt);
@@ -470,7 +597,7 @@ pub fn build_udp_reply_frame(
         |buf| buf.copy_from_slice(payload),
         &caps,
     );
-    frame
+    Some(frame)
 }
 
 #[cfg(test)]
@@ -604,5 +731,68 @@ mod tests {
             vec![("cloudflare.com".to_string(), Ipv4Addr::new(104, 16, 1, 2))]
         );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn fake_ip_and_domain_cache_reject_ip_literals_localhost_and_overlong_names() {
+        let mut pool = FakeIpPool::new(32);
+        let mut cache = DomainCache::new(32);
+
+        for blocked in [
+            "127.0.0.1",
+            "192.168.1.1",
+            "10.0.0.1",
+            "::1",
+            "[::1]",
+            "localhost",
+            "sub.localhost",
+        ] {
+            let q = sample_dns_query(0x3333, blocked, QTYPE_A);
+            let resp = pool.answer_query(&q).expect("returns REFUSED reply");
+            assert_eq!(resp[3] & 0x0F, 5, "expected RCODE=5 (REFUSED) for {blocked}");
+            assert!(
+                pool.by_domain.is_empty(),
+                "must not allocate Fake-IP for {blocked}"
+            );
+
+            cache.insert(Ipv4Addr::new(93, 184, 216, 34), blocked.to_string());
+            assert_eq!(cache.get(Ipv4Addr::new(93, 184, 216, 34)), None);
+        }
+
+        // Overlong RFC 1035 domain (> 255 wire bytes) must fail parse cleanly.
+        let long_domain = format!(
+            "{}.{}.{}.{}.example.com",
+            "a".repeat(60),
+            "b".repeat(60),
+            "c".repeat(60),
+            "d".repeat(60)
+        );
+        assert!(long_domain.len() > MAX_DNS_PRESENTATION_LEN);
+        let q_long = sample_dns_query(0x4444, &long_domain, QTYPE_A);
+        assert!(parse_dns_query(&q_long).is_none());
+        assert!(pool.answer_query(&q_long).is_none());
+    }
+
+    #[test]
+    fn udp_reply_frame_bounds_and_truncated_dns_fallback() {
+        let huge = vec![0xAA; MAX_UDP_PAYLOAD_LEN + 1];
+        assert!(build_udp_reply_frame(
+            [0x52, 0x54, 0x00, 0x77, 0x00, 0x01],
+            EthernetAddress([0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]),
+            Ipv4Addr::new(1, 1, 1, 1),
+            53,
+            Ipv4Addr::new(10, 77, 0, 2),
+            53535,
+            &huge,
+        )
+        .is_none());
+
+        let mut oversized_dns = sample_dns_query(0x5555, "big.example.com", QTYPE_A);
+        oversized_dns[2] |= 0x80; // QR=1
+        oversized_dns[7] = 10; // pretend many answers
+        oversized_dns.resize(MAX_UDP_DNS_REPLY_LEN + 100, 0);
+        let truncated = build_truncated_reply(&oversized_dns).expect("truncated DNS reply");
+        assert!(truncated.len() <= MAX_UDP_DNS_REPLY_LEN);
+        assert_ne!(truncated[2] & 0x02, 0, "expected TC=1 bit set");
     }
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/Nwflower/reims-go/internal/driver"
 	"github.com/Nwflower/reims-go/internal/guesttools"
 	"github.com/Nwflower/reims-go/internal/i18n"
+	"github.com/Nwflower/reims-go/internal/macos/reims"
 	"github.com/Nwflower/reims-go/internal/plugin"
 	"github.com/Nwflower/reims-go/internal/plugin/builtin"
 )
@@ -215,6 +216,20 @@ func TestProxyConfigInheritanceAndHostDNSConflict(t *testing.T) {
 		t.Fatalf("unexpected merged proxy config: %+v", cfg)
 	}
 
+	// Explicit empty per-VM password override must NOT fall back to global DPAPI secret.
+	if err := mgr.SetSettings(builtin.IDProxyBridge, vmKey, map[string]any{
+		"password": "",
+	}); err != nil {
+		t.Fatalf("SetSettings empty vm1 password: %v", err)
+	}
+	clearedCfg, err := a.proxyBridgeConfigForVM("vm1", "", "", "proxy.sock")
+	if err != nil {
+		t.Fatalf("proxyBridgeConfigForVM after password clear: %v", err)
+	}
+	if clearedCfg.Password != "" {
+		t.Fatalf("explicitly cleared per-VM password leaked global secret: %q", clearedCfg.Password)
+	}
+
 	// HostDNS conflict detection blocks proxy mode until disabled.
 	vmDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(vmDir, "vm.toml"), []byte("[network]\nenabled = false\n"), 0o600); err != nil {
@@ -269,5 +284,20 @@ func TestLockProxyVMBridgeSerializesCaseInsensitiveVMAndFreesEntry(t *testing.T)
 	a.proxyVMLocks.Range(func(_, _ any) bool { remaining++; return true })
 	if remaining != 0 {
 		t.Fatalf("expected proxyVMLocks refcounted cleanup, got %d remaining entries", remaining)
+	}
+}
+
+func TestNormalizeCreateNetworkOpts(t *testing.T) {
+	proxyOpts := normalizeCreateNetworkOpts(reims.CreateOpts{NetworkMode: "proxy", SSHPort: 2222})
+	if proxyOpts.Network == nil || *proxyOpts.Network || proxyOpts.SSHPort != 0 {
+		t.Fatalf("proxy create opts leaked NAT/SSHPort: network=%v ssh=%d", proxyOpts.Network, proxyOpts.SSHPort)
+	}
+	bridgeOpts := normalizeCreateNetworkOpts(reims.CreateOpts{NetworkMode: "bridge", SSHPort: 2222})
+	if bridgeOpts.Network == nil || *bridgeOpts.Network || bridgeOpts.SSHPort != 0 {
+		t.Fatalf("bridge create opts leaked NAT/SSHPort: network=%v ssh=%d", bridgeOpts.Network, bridgeOpts.SSHPort)
+	}
+	natOpts := normalizeCreateNetworkOpts(reims.CreateOpts{NetworkMode: "nat", SSHPort: 2222})
+	if natOpts.Network == nil || !*natOpts.Network || natOpts.SSHPort != 2222 {
+		t.Fatalf("nat create opts should stay enabled with SSHPort=2222: network=%v ssh=%d", natOpts.Network, natOpts.SSHPort)
 	}
 }

@@ -147,8 +147,8 @@ impl ProxyConfig {
                 }
                 "host" | "proxy_host" => {
                     let host = val.as_str()?.trim();
-                    if host.is_empty() {
-                        return Err(ConfigError::InvalidValue("proxy host cannot be empty".into()));
+                    if !is_valid_proxy_host(host) {
+                        return Err(ConfigError::InvalidValue("invalid proxy host".into()));
                     }
                     next.host = host.to_string();
                 }
@@ -400,10 +400,11 @@ where
             }
             "--proxy-host" => {
                 let val = next_val(&mut iter, &arg)?;
-                if val.trim().is_empty() {
-                    return Err(ConfigError::InvalidValue("--proxy-host cannot be empty".into()));
+                let trimmed = val.trim();
+                if !is_valid_proxy_host(trimmed) {
+                    return Err(ConfigError::InvalidValue("--proxy-host is invalid".into()));
                 }
-                cfg.proxy.host = val.trim().to_string();
+                cfg.proxy.host = trimmed.to_string();
             }
             "--proxy-port" => {
                 let val = next_val(&mut iter, &arg)?;
@@ -488,6 +489,10 @@ where
     }
 
     Ok(CliAction::Run(cfg))
+}
+
+fn is_valid_proxy_host(host: &str) -> bool {
+    !host.is_empty() && !host.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 fn next_val<I: Iterator<Item = String>>(iter: &mut I, flag: &str) -> Result<String, ConfigError> {
@@ -683,9 +688,43 @@ fn parse_json_string(
                 Some((_, '"')) => s.push('"'),
                 Some((_, '\\')) => s.push('\\'),
                 Some((_, '/')) => s.push('/'),
+                Some((_, 'b')) => s.push('\u{0008}'),
+                Some((_, 'f')) => s.push('\u{000C}'),
                 Some((_, 'n')) => s.push('\n'),
                 Some((_, 'r')) => s.push('\r'),
                 Some((_, 't')) => s.push('\t'),
+                Some((_, 'u')) => {
+                    let code = parse_hex4(chars)?;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        if !matches!(chars.next(), Some((_, '\\')))
+                            || !matches!(chars.next(), Some((_, 'u')))
+                        {
+                            return Err(ConfigError::InvalidValue(
+                                "unpaired high UTF-16 surrogate in JSON string".into(),
+                            ));
+                        }
+                        let low = parse_hex4(chars)?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return Err(ConfigError::InvalidValue(
+                                "invalid low UTF-16 surrogate in JSON string".into(),
+                            ));
+                        }
+                        let cp = 0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                        let decoded = char::from_u32(cp).ok_or_else(|| {
+                            ConfigError::InvalidValue("invalid unicode codepoint".into())
+                        })?;
+                        s.push(decoded);
+                    } else if (0xDC00..=0xDFFF).contains(&code) {
+                        return Err(ConfigError::InvalidValue(
+                            "unexpected low UTF-16 surrogate in JSON string".into(),
+                        ));
+                    } else {
+                        let decoded = char::from_u32(code as u32).ok_or_else(|| {
+                            ConfigError::InvalidValue("invalid unicode codepoint".into())
+                        })?;
+                        s.push(decoded);
+                    }
+                }
                 Some((_, other)) => {
                     return Err(ConfigError::InvalidValue(format!(
                         "unsupported escape '\\{other}' in JSON string"
@@ -693,10 +732,31 @@ fn parse_json_string(
                 }
                 None => return Err(ConfigError::InvalidValue("unterminated JSON escape".into())),
             },
+            c if (c as u32) < 0x20 => {
+                return Err(ConfigError::InvalidValue(
+                    "unescaped control character in JSON string".into(),
+                ));
+            }
             other => s.push(other),
         }
     }
     Err(ConfigError::InvalidValue("unterminated JSON string".into()))
+}
+
+fn parse_hex4(
+    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+) -> Result<u16, ConfigError> {
+    let mut val = 0u16;
+    for _ in 0..4 {
+        let Some((_, ch)) = chars.next() else {
+            return Err(ConfigError::InvalidValue("truncated \\uXXXX escape".into()));
+        };
+        let digit = ch
+            .to_digit(16)
+            .ok_or_else(|| ConfigError::InvalidValue(format!("invalid hex digit '{ch}' in \\uXXXX")))?;
+        val = (val << 4) | (digit as u16);
+    }
+    Ok(val)
 }
 
 fn parse_json_value(
@@ -879,5 +939,20 @@ mod tests {
             "127.0.0.1:0",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn json_control_line_decodes_unicode_escapes_and_rejects_bad_surrogates() {
+        let mut cfg = ProxyConfig::default();
+        cfg.apply_json_line(
+            r#"{"username":"user\u003c\u003e\u0026","password":"pw\uD83D\uDE00\b\f"}"#,
+        )
+        .expect("unicode escapes decode cleanly");
+        assert_eq!(cfg.username.as_deref(), Some("user<>&"));
+        assert_eq!(cfg.password.as_deref(), Some("pw😀\u{0008}\u{000C}"));
+
+        assert!(cfg.apply_json_line(r#"{"password":"\uD83D"}"#).is_err());
+        assert!(cfg.apply_json_line(r#"{"password":"\uZZZZ"}"#).is_err());
+        assert!(cfg.apply_json_line("{\"password\":\"a\x01b\"}").is_err());
     }
 }

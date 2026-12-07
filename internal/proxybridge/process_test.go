@@ -137,6 +137,25 @@ func TestResolveExecutableMaterializesEmbeddedAndCleansStale(t *testing.T) {
 		t.Fatalf("cache hit ResolveExecutable = (%q, %v), want %q", resolvedAgain, err, resolved)
 	}
 
+	// Same-size tampering in cache must fail SHA-256 verification and restore clean binary.
+	origBytes, err := os.ReadFile(resolved)
+	if err != nil || len(origBytes) < 16 {
+		t.Fatalf("read materialized binary: %v", err)
+	}
+	tampered := append([]byte(nil), origBytes...)
+	tampered[len(tampered)/2] ^= 0xFF
+	if err := os.WriteFile(resolved, tampered, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	restoredPath, err := ResolveExecutable(dataRoot)
+	if err != nil || restoredPath != resolved {
+		t.Fatalf("ResolveExecutable after tamper = (%q, %v), want %q", restoredPath, err, resolved)
+	}
+	restoredBytes, err := os.ReadFile(restoredPath)
+	if err != nil || len(restoredBytes) != len(origBytes) || restoredBytes[len(restoredBytes)/2] != origBytes[len(origBytes)/2] {
+		t.Fatal("expected ResolveExecutable to detect SHA-256 mismatch and restore embedded binary")
+	}
+
 	// Explicit broken REIMS_PROXY_BRIDGE_EXE must fail instead of silently falling back.
 	t.Setenv(EnvExecutable, filepath.Join(dataRoot, "missing.exe"))
 	if _, err := ResolveExecutable(dataRoot); err == nil {
@@ -507,13 +526,38 @@ func TestUpdateProxyRestartingAndConcurrency(t *testing.T) {
 		}
 	}
 	writtenMu.Lock()
-	defer writtenMu.Unlock()
 	if len(writtenPorts) != 5 || writtenPorts[0] != 7891 {
+		writtenMu.Unlock()
 		t.Fatalf("unexpected write order: %v", writtenPorts)
 	}
 	lastPort := writtenPorts[len(writtenPorts)-1]
+	writesBefore := len(writtenPorts)
+	writtenMu.Unlock()
 	if got := liveBridge.Config().Port; got != lastPort {
-		t.Fatalf("b.Config().Port = %d diverged from last stdin write port %d (order=%v)", got, lastPort, writtenPorts)
+		t.Fatalf("b.Config().Port = %d diverged from last stdin write port %d", got, lastPort)
+	}
+
+	// EnsureProxy must NOT write a control line when live config is unchanged.
+	unchanged := liveBridge.Config()
+	if err := liveBridge.EnsureProxy(unchanged); err != nil {
+		t.Fatalf("EnsureProxy(unchanged): %v", err)
+	}
+	writtenMu.Lock()
+	writesAfterUnchanged := len(writtenPorts)
+	writtenMu.Unlock()
+	if writesAfterUnchanged != writesBefore {
+		t.Fatalf("EnsureProxy(unchanged) unexpectedly wrote control line (writes %d -> %d)", writesBefore, writesAfterUnchanged)
+	}
+	changed := unchanged
+	changed.Port = 7899
+	if err := liveBridge.EnsureProxy(changed); err != nil {
+		t.Fatalf("EnsureProxy(changed): %v", err)
+	}
+	writtenMu.Lock()
+	snapshot := append([]int(nil), writtenPorts...)
+	writtenMu.Unlock()
+	if len(snapshot) != writesBefore+1 || liveBridge.Config().Port != 7899 {
+		t.Fatalf("EnsureProxy(changed) did not apply new port: writes=%v active=%+v", snapshot, liveBridge.Config())
 	}
 }
 

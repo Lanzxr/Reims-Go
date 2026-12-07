@@ -12,12 +12,13 @@ import { api } from '../wails'
 
 type Mode = 'off' | 'nat' | 'bridge' | 'proxy'
 
-export function VMNetworkSettings({ name, locale, running, disabled, stagedDirty, onBusy, onSaved }: {
+export function VMNetworkSettings({ name, locale, running, disabled, stagedDirty, pluginRefresh = 0, onBusy, onSaved }: {
   name: string
   locale: Locale
   running: boolean
   disabled: boolean
   stagedDirty: boolean
+  pluginRefresh?: number
   onBusy: (busy: boolean) => void
   onSaved: () => void
 }) {
@@ -28,7 +29,7 @@ export function VMNetworkSettings({ name, locale, running, disabled, stagedDirty
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<ParsedAppError | null>(null)
   const [dependencyRefresh, setDependencyRefresh] = useState(0)
-  const { plan, planning, planError } = useNetworkPlan(name, mode, uplink, !!state, `${dependencyRefresh}:${locale}`)
+  const { plan, planning, planError } = useNetworkPlan(name, mode, uplink, !!state, `${dependencyRefresh}:${pluginRefresh}:${locale}`)
 
   useEffect(() => {
     let active = true

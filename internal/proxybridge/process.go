@@ -126,6 +126,17 @@ func (b *Bridge) Config() Config {
 	return b.cfg
 }
 
+// IsActive reports whether the bridge has not been closed and currently owns a
+// live running sidecar child stdin pipe.
+func (b *Bridge) IsActive() bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return !b.closed && b.stdin != nil
+}
+
 // DesiredConfig returns the latest queued configuration if an update is awaiting
 // sidecar restart recovery, or the active Config otherwise.
 func (b *Bridge) DesiredConfig() Config {

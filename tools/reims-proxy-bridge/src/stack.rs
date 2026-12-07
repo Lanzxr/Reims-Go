@@ -28,6 +28,7 @@ const RELAY_CHANNEL_CHUNKS: usize = 4;
 const UDP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const STUCK_TCP_STATE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_LOCAL_TCP_DNS_BUF: usize = 16_386;
+const MAX_LOCAL_TCP_DNS_TX_QUEUE: usize = 64;
 const DOMAIN_CACHE_CAP: usize = 2048;
 const FAKE_IP_POOL_CAP: usize = 4096;
 const MAX_INFLIGHT_DNS_QUERIES: usize = 64;
@@ -221,6 +222,7 @@ type DnsInflightKey = (u16, String, u16);
 struct UdpSessionHandle {
     tx: mpsc::Sender<(TargetAddr, Vec<u8>)>,
     last_active: Instant,
+    pinned_domain: Option<String>,
     task: JoinHandle<()>,
 }
 
@@ -439,6 +441,7 @@ pub async fn run_bridge_engine(
                 }
                 proxy_cfg = proxy_cfg_rx.borrow_and_update().clone();
                 if proxy_cfg.reset_on_switch {
+                    domain_cache.clear();
                     reset_all_proxied_connections(
                         &mut device,
                         &mut iface,
@@ -1039,13 +1042,23 @@ fn handle_proxied_udp(
     }
     let key = (src_ip, src_port, dst_ip);
     let is_fake_target = FakeIpPool::is_fake_ip(dst_ip);
-    let target = dns::resolve_target(dst_ip, dst_port, proxy_cfg.dns_mode, fake_pool, domain_cache);
 
     if let Some(sess) = udp_sessions.get_mut(&key) {
         sess.last_active = Instant::now();
+        let target = if let Some(ref dom) = sess.pinned_domain {
+            TargetAddr::Domain(dom.clone(), dst_port)
+        } else {
+            dns::resolve_target(dst_ip, dst_port, proxy_cfg.dns_mode, fake_pool, domain_cache)
+        };
         let _ = sess.tx.try_send((target, payload.to_vec()));
         return;
     }
+
+    let target = dns::resolve_target(dst_ip, dst_port, proxy_cfg.dns_mode, fake_pool, domain_cache);
+    let pinned_domain = match &target {
+        TargetAddr::Domain(dom, _) => Some(dom.clone()),
+        TargetAddr::Ip(_) => None,
+    };
 
     if udp_sessions.len() >= max_udp_sessions {
         if let Some(oldest_key) = udp_sessions
@@ -1126,6 +1139,7 @@ fn handle_proxied_udp(
         UdpSessionHandle {
             tx,
             last_active: Instant::now(),
+            pinned_domain,
             task,
         },
     );
@@ -1425,7 +1439,10 @@ fn pump_tcp_connections(
                 tx_queue,
                 guest_eof,
             } => {
-                while socket.can_recv() && rx_buf.len() < MAX_LOCAL_TCP_DNS_BUF {
+                while socket.can_recv()
+                    && rx_buf.len() < MAX_LOCAL_TCP_DNS_BUF
+                    && tx_queue.len() < MAX_LOCAL_TCP_DNS_TX_QUEUE
+                {
                     let room = MAX_LOCAL_TCP_DNS_BUF - rx_buf.len();
                     let recv_res = socket.recv(|slice| {
                         let take = slice.len().min(room);
@@ -1448,7 +1465,7 @@ fn pump_tcp_connections(
                 }
 
                 let mut protocol_error = false;
-                while rx_buf.len() >= 2 {
+                while rx_buf.len() >= 2 && tx_queue.len() < MAX_LOCAL_TCP_DNS_TX_QUEUE {
                     let qlen = u16::from_be_bytes([rx_buf[0], rx_buf[1]]) as usize;
                     if qlen < 12 || qlen > MAX_LOCAL_TCP_DNS_BUF - 2 {
                         protocol_error = true;
@@ -1705,6 +1722,124 @@ mod tests {
         ] {
             assert!(is_blocked_destination(lan_ip, &net, true));
             assert!(!is_blocked_destination(lan_ip, &net, false));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn udp_session_pins_fake_ip_domain_across_pool_eviction() {
+        let mut fake_pool = FakeIpPool::new(32);
+        let domain_cache = DomainCache::new(32);
+        let fake_ip = fake_pool.allocate("quic.example.com");
+
+        let mut udp_sessions: HashMap<UdpSessionKey, UdpSessionHandle> = HashMap::new();
+        let (gw_tx, _gw_rx) = mpsc::channel(8);
+        let net = GuestNetConfig::default();
+        // Force ProxyProtocol::Http so spawned task exits immediately without network I/O;
+        // we inspect the channel by replacing tx with a test probe after creation.
+        let mut proxy_cfg = ProxyConfig::default();
+        proxy_cfg.dns_mode = DnsMode::FakeIp;
+
+        handle_proxied_udp(
+            EthernetAddress([0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]),
+            &net,
+            &proxy_cfg,
+            8,
+            Ipv4Addr::new(10, 77, 0, 2),
+            55000,
+            fake_ip,
+            443,
+            b"hello",
+            &fake_pool,
+            &domain_cache,
+            &mut udp_sessions,
+            &gw_tx,
+        );
+
+        let key = (Ipv4Addr::new(10, 77, 0, 2), 55000, fake_ip);
+        let (probe_tx, mut probe_rx) = mpsc::channel(8);
+        {
+            let sess = udp_sessions.get_mut(&key).expect("udp session created");
+            assert_eq!(sess.pinned_domain.as_deref(), Some("quic.example.com"));
+            sess.tx = probe_tx;
+        }
+
+        // Evict all entries including fake_ip from fake_pool.
+        for i in 0..64 {
+            fake_pool.allocate(&format!("churn-{i}.example.net"));
+        }
+        assert_eq!(fake_pool.lookup(fake_ip), None);
+
+        handle_proxied_udp(
+            EthernetAddress([0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]),
+            &net,
+            &proxy_cfg,
+            8,
+            Ipv4Addr::new(10, 77, 0, 2),
+            55000,
+            fake_ip,
+            443,
+            b"packet2",
+            &fake_pool,
+            &domain_cache,
+            &mut udp_sessions,
+            &gw_tx,
+        );
+
+        let (sent_target, sent_payload) = probe_rx.recv().await.expect("pinned target sent");
+        assert_eq!(
+            sent_target,
+            TargetAddr::Domain("quic.example.com".to_string(), 443)
+        );
+        assert_eq!(sent_payload, b"packet2");
+
+        for (_, sess) in udp_sessions.drain() {
+            sess.task.abort();
+        }
+    }
+
+    #[test]
+    fn local_fake_dns_caps_tx_queue_under_query_flood() {
+        let tuple = TcpTuple {
+            src_ip: Ipv4Addr::new(10, 77, 0, 2),
+            src_port: 54000,
+            dst_ip: Ipv4Addr::new(10, 77, 0, 1),
+            dst_port: DNS_PORT,
+        };
+        let mut sockets = SocketSet::new(vec![]);
+        let mut tcp_conns = HashMap::new();
+        spawn_local_fake_dns_tcp(tuple, &mut sockets, &mut tcp_conns);
+
+        // Build > MAX_LOCAL_TCP_DNS_TX_QUEUE minimal valid 12-byte+question queries.
+        let mut query = Vec::new();
+        query.extend_from_slice(&0x1234u16.to_be_bytes());
+        query.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        query.extend_from_slice(&[7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0]);
+        query.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+
+        let mut flood = Vec::new();
+        for _ in 0..(MAX_LOCAL_TCP_DNS_TX_QUEUE + 16) {
+            flood.extend_from_slice(&(query.len() as u16).to_be_bytes());
+            flood.extend_from_slice(&query);
+        }
+
+        if let TcpKind::LocalFakeDns { rx_buf, .. } = &mut tcp_conns.get_mut(&tuple).unwrap().kind {
+            *rx_buf = flood;
+        }
+        let mut fake_pool = FakeIpPool::new(32);
+        let wake = Arc::new(Notify::new());
+        pump_tcp_connections(&mut sockets, &mut tcp_conns, &mut fake_pool, &wake);
+
+        if let TcpKind::LocalFakeDns {
+            rx_buf, tx_queue, ..
+        } = &tcp_conns.get(&tuple).unwrap().kind
+        {
+            assert_eq!(tx_queue.len(), MAX_LOCAL_TCP_DNS_TX_QUEUE);
+            assert!(
+                !rx_buf.is_empty(),
+                "excess queries must stay buffered rather than growing tx_queue past cap"
+            );
+        } else {
+            panic!("expected LocalFakeDns");
         }
     }
 }

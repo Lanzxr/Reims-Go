@@ -395,6 +395,10 @@ func (a *App) GetVMNetworkSettings(name string) (result VMNetworkSettings, err e
 				transportOK = false
 				result.Notes = append(result.Notes, networkmsg.Summary(err, a.locale()))
 			}
+			if result.Running && transition == "" && !a.hasActiveProxyBridge(d.Name) {
+				transportOK = false
+				result.Notes = append(result.Notes, networkmsg.Text(a.locale(), "err.proxy_bridge_start"))
+			}
 		}
 		result.Ready = result.Ready && transportOK && selected.GUID != "" && selected.Status == "Up"
 		if !a.npcapPluginEnabled() {
@@ -413,6 +417,10 @@ func (a *App) GetVMNetworkSettings(name string) (result VMNetworkSettings, err e
 			if err := requireExistingUnixNetwork(d); err != nil {
 				transportOK = false
 				result.Notes = append(result.Notes, networkmsg.Summary(err, a.locale()))
+			}
+			if result.Running && transition == "" && !a.hasActiveProxyBridge(d.Name) {
+				transportOK = false
+				result.Notes = append(result.Notes, networkmsg.Text(a.locale(), "err.proxy_bridge_start"))
 			}
 		}
 		result.Ready = result.Ready && transportOK
@@ -889,6 +897,17 @@ func (a *App) stopProxyBridge(name string) {
 	}
 }
 
+func (a *App) hasActiveProxyBridge(name string) bool {
+	a.proxyMu.Lock()
+	if a.proxyBridgesStopped {
+		a.proxyMu.Unlock()
+		return false
+	}
+	bridge := a.proxyBridges[name]
+	a.proxyMu.Unlock()
+	return bridge != nil && bridge.IsActive()
+}
+
 func (a *App) closeProxyBridges() {
 	a.proxyMu.Lock()
 	a.proxyBridgesStopped = true
@@ -1014,6 +1033,7 @@ func (a *App) registerExistingProxyBridges(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	checkedProxy := false
 	for _, vm := range vms {
 		if ctx.Err() != nil {
 			return
@@ -1025,6 +1045,7 @@ func (a *App) registerExistingProxyBridges(ctx context.Context) {
 		if err != nil || reims.ProxyBridgeSocket(d.ExtraArgs) == "" {
 			continue
 		}
+		checkedProxy = true
 		record, err := reims.ReadNetworkRecord(d.Directory)
 		if err == nil {
 			err = a.prepareProxyNetwork(ctx, c, d, record, true)
@@ -1032,6 +1053,9 @@ func (a *App) registerExistingProxyBridges(ctx context.Context) {
 		if err != nil {
 			a.emitVMLog(vm.Name, networkmsg.Text(a.locale(), "log.proxy_restore_failed")+" "+networkmsg.Localize(err, a.locale()).Error())
 		}
+	}
+	if checkedProxy {
+		a.emitStateChanged()
 	}
 }
 

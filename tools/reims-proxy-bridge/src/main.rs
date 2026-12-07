@@ -5,6 +5,8 @@ use std::process::ExitCode;
 use std::thread;
 use tokio::sync::watch;
 
+const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cfg = match parse_args(&args) {
@@ -81,34 +83,43 @@ fn spawn_stdin_monitor(
         .name("stdin-monitor".to_string())
         .spawn(move || {
             let stdin = std::io::stdin();
-            let locked = stdin.lock();
-            for line_res in locked.lines() {
-                let Ok(line) = line_res else {
-                    break;
-                };
-                let Some(ref tx) = proxy_tx else {
-                    continue;
-                };
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                match current.apply_json_line(trimmed) {
-                    Ok(()) => {
+            let mut locked = stdin.lock();
+            loop {
+                match read_bounded_line(&mut locked, MAX_CONTROL_LINE_BYTES) {
+                    BoundedLine::Eof | BoundedLine::IoErr(_) => break,
+                    BoundedLine::TooLong => {
                         eprintln!(
-                            "[reims-proxy-bridge] switched upstream proxy: protocol={} addr={}:{} udp={} block_lan={}",
-                            current.protocol,
-                            current.host,
-                            current.port,
-                            current.udp_forwarding_enabled(),
-                            current.block_lan
+                            "[reims-proxy-bridge] control JSON line exceeded {} bytes; ignoring",
+                            MAX_CONTROL_LINE_BYTES
                         );
-                        if tx.send(current.clone()).is_err() {
-                            break;
-                        }
+                        continue;
                     }
-                    Err(err) => {
-                        eprintln!("[reims-proxy-bridge] invalid control JSON line: {err}");
+                    BoundedLine::Line(line) => {
+                        let Some(ref tx) = proxy_tx else {
+                            continue;
+                        };
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        match current.apply_json_line(trimmed) {
+                            Ok(()) => {
+                                eprintln!(
+                                    "[reims-proxy-bridge] switched upstream proxy: protocol={} addr={}:{} udp={} block_lan={}",
+                                    current.protocol,
+                                    current.host,
+                                    current.port,
+                                    current.udp_forwarding_enabled(),
+                                    current.block_lan
+                                );
+                                if tx.send(current.clone()).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("[reims-proxy-bridge] invalid control JSON line: {err}");
+                            }
+                        }
                     }
                 }
             }
@@ -124,15 +135,78 @@ enum InitialControlOutcome {
     Error(String),
 }
 
+enum BoundedLine {
+    Line(String),
+    Eof,
+    TooLong,
+    IoErr(std::io::Error),
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> BoundedLine {
+    let mut raw = Vec::with_capacity(256);
+    let mut oversized = false;
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return BoundedLine::IoErr(e),
+        };
+        if buf.is_empty() {
+            if oversized {
+                return BoundedLine::TooLong;
+            }
+            if raw.is_empty() {
+                return BoundedLine::Eof;
+            }
+            return match String::from_utf8(raw) {
+                Ok(s) => BoundedLine::Line(s),
+                Err(e) => BoundedLine::IoErr(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    e,
+                )),
+            };
+        }
+        if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
+            let chunk_len = nl_pos + 1;
+            if oversized || raw.len() + chunk_len > max_bytes {
+                reader.consume(chunk_len);
+                return BoundedLine::TooLong;
+            }
+            raw.extend_from_slice(&buf[..chunk_len]);
+            reader.consume(chunk_len);
+            return match String::from_utf8(raw) {
+                Ok(s) => BoundedLine::Line(s),
+                Err(e) => BoundedLine::IoErr(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    e,
+                )),
+            };
+        }
+        let avail = buf.len();
+        if !oversized && raw.len() + avail <= max_bytes {
+            raw.extend_from_slice(buf);
+        } else {
+            oversized = true;
+            raw.clear();
+        }
+        reader.consume(avail);
+    }
+}
+
 fn read_initial_control(proxy: &mut ProxyConfig) -> InitialControlOutcome {
     let stdin = std::io::stdin();
     let mut locked = stdin.lock();
-    let mut line = String::new();
     loop {
-        line.clear();
-        match locked.read_line(&mut line) {
-            Ok(0) => return InitialControlOutcome::Eof,
-            Ok(_) => {
+        match read_bounded_line(&mut locked, MAX_CONTROL_LINE_BYTES) {
+            BoundedLine::Eof => return InitialControlOutcome::Eof,
+            BoundedLine::TooLong => {
+                return InitialControlOutcome::Error(format!(
+                    "control line exceeded {} bytes",
+                    MAX_CONTROL_LINE_BYTES
+                ));
+            }
+            BoundedLine::IoErr(err) => return InitialControlOutcome::Error(err.to_string()),
+            BoundedLine::Line(line) => {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -142,7 +216,26 @@ fn read_initial_control(proxy: &mut ProxyConfig) -> InitialControlOutcome {
                     Err(err) => InitialControlOutcome::Error(err.to_string()),
                 };
             }
-            Err(err) => return InitialControlOutcome::Error(err.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_bounded_line_rejects_oversized_and_reads_next_line() {
+        let mut input = "a".repeat(64);
+        input.push('\n');
+        input.push_str("{\"port\":7890}\n");
+        let mut cursor = Cursor::new(input.into_bytes());
+        assert!(matches!(read_bounded_line(&mut cursor, 32), BoundedLine::TooLong));
+        let BoundedLine::Line(next) = read_bounded_line(&mut cursor, 32) else {
+            panic!("expected valid second line after oversized line");
+        };
+        assert_eq!(next, "{\"port\":7890}\n");
+        assert!(matches!(read_bounded_line(&mut cursor, 32), BoundedLine::Eof));
     }
 }

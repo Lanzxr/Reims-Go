@@ -384,6 +384,11 @@ impl DomainCache {
             self.insert(ip, domain);
         }
     }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
 }
 
 /// Bounded Fake-IP pool in `198.18.0.0/15` (RFC 2544 benchmarking space).

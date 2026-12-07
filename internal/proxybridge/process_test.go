@@ -559,6 +559,20 @@ func TestUpdateProxyRestartingAndConcurrency(t *testing.T) {
 	if len(snapshot) != writesBefore+1 || liveBridge.Config().Port != 7899 {
 		t.Fatalf("EnsureProxy(changed) did not apply new port: writes=%v active=%+v", snapshot, liveBridge.Config())
 	}
+
+	var nilBridge *Bridge
+	if nilBridge.IsActive() {
+		t.Fatal("nil Bridge must report IsActive() == false")
+	}
+	if !liveBridge.IsActive() {
+		t.Fatal("live non-closed Bridge with stdin must report IsActive() == true")
+	}
+	liveBridge.mu.Lock()
+	liveBridge.closed = true
+	liveBridge.mu.Unlock()
+	if liveBridge.IsActive() {
+		t.Fatal("closed Bridge must report IsActive() == false")
+	}
 }
 
 func TestSuperviseAppliesQueuedUpdateAcrossRestartWithRealBinary(t *testing.T) {

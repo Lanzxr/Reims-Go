@@ -15,6 +15,7 @@ import (
 	"github.com/Nwflower/reims-go/internal/macos/reims"
 	"github.com/Nwflower/reims-go/internal/plugin"
 	"github.com/Nwflower/reims-go/internal/plugin/builtin"
+	"github.com/Nwflower/reims-go/internal/proxybridge"
 )
 
 func TestRunNetworkTransactionBranches(t *testing.T) {
@@ -299,5 +300,22 @@ func TestNormalizeCreateNetworkOpts(t *testing.T) {
 	natOpts := normalizeCreateNetworkOpts(reims.CreateOpts{NetworkMode: "nat", SSHPort: 2222})
 	if natOpts.Network == nil || !*natOpts.Network || natOpts.SSHPort != 2222 {
 		t.Fatalf("nat create opts should stay enabled with SSHPort=2222: network=%v ssh=%d", natOpts.Network, natOpts.SSHPort)
+	}
+}
+
+func TestHasActiveProxyBridgeChecksLiveState(t *testing.T) {
+	a := &App{}
+	if a.hasActiveProxyBridge("missing-vm") {
+		t.Fatal("missing bridge must not be reported active")
+	}
+	a.proxyBridges = map[string]*proxybridge.Bridge{
+		"stopped-vm": &proxybridge.Bridge{},
+	}
+	if a.hasActiveProxyBridge("stopped-vm") {
+		t.Fatal("bridge with nil stdin must not be reported active")
+	}
+	a.proxyBridgesStopped = true
+	if a.hasActiveProxyBridge("stopped-vm") {
+		t.Fatal("bridges must report inactive when proxyBridgesStopped is true")
 	}
 }

@@ -146,6 +146,20 @@ pub fn build_servfail(query: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Build a minimal 12-byte `FORMERR` (`RCODE = 1`) reply for unparseable DNS queries
+/// (`QR=0`, length `>= 12`), returning `None` for responses (`QR=1`) or undersized packets.
+pub fn build_formerr(query: &[u8]) -> Option<Vec<u8>> {
+    if query.len() < 12 || (query[2] & 0x80) != 0 {
+        return None;
+    }
+    let rd = query[2] & 0x01;
+    let mut out = query[..12].to_vec();
+    out[2] = 0x80 | (query[2] & 0x78) | rd;
+    out[3] = 0x81; // RA=1, RCODE=1 (FORMERR)
+    out[4..12].fill(0);
+    Some(out)
+}
+
 /// Build a minimal `TC=1` truncated reply when a proxied TCP DNS response
 /// exceeds the unfragmented UDP DNS limit so the guest retries via TCP/53.
 pub fn build_truncated_reply(response: &[u8]) -> Option<Vec<u8>> {

@@ -36,6 +36,7 @@ const FAKE_IP_POOL_CAP: usize = 4096;
 const MAX_INFLIGHT_DNS_QUERIES: usize = 64;
 const MAX_DNS_WAITERS_PER_KEY: usize = 16;
 const CONTROL_QUEUE_CAP: usize = 256;
+const CTRL_FLUSH_RETRY_DELAY: Duration = Duration::from_millis(25);
 
 /// Lock-light bounded frame buffer pool shared between socket I/O and the bridge engine.
 #[derive(Clone)]
@@ -374,6 +375,23 @@ fn enqueue_ctrl(
     }
 }
 
+fn compute_engine_sleep_dur(
+    delay: Option<SmolDuration>,
+    has_active_flows: bool,
+    has_pending_ctrl: bool,
+) -> Option<Duration> {
+    let base = match (delay, has_active_flows) {
+        (Some(d), _) => Some(Duration::from_millis(d.total_millis().max(1))),
+        (None, true) => Some(Duration::from_secs(15)),
+        (None, false) => None,
+    };
+    if has_pending_ctrl {
+        Some(base.map_or(CTRL_FLUSH_RETRY_DELAY, |d| d.min(CTRL_FLUSH_RETRY_DELAY)))
+    } else {
+        base
+    }
+}
+
 /// Core L2/L3/smoltcp bridge engine driving one QEMU guest connection.
 pub async fn run_bridge_engine(
     cfg: BridgeConfig,
@@ -445,7 +463,10 @@ pub async fn run_bridge_engine(
                     match tokio::time::timeout(Duration::from_millis(50), ctrl_tx.send(frame)).await
                     {
                         Ok(Ok(())) => {}
-                        Ok(Err(_)) => break,
+                        Ok(Err(_)) => {
+                            pending_ctrl.clear();
+                            break;
+                        }
                         Err(_) => {
                             eprintln!(
                                 "[reims-proxy-bridge] control channel timed out; dropping frame"
@@ -454,7 +475,10 @@ pub async fn run_bridge_engine(
                         }
                     }
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    pending_ctrl.clear();
+                    break;
+                }
             }
         }
 
@@ -538,11 +562,8 @@ pub async fn run_bridge_engine(
         // 6. Sleep cleanly on next timer (`poll_delay`) OR immediate I/O / relay / config wakeups.
         let delay = iface.poll_delay(smol_now(start_instant), &sockets);
         let has_active_flows = !tcp_conns.is_empty() || !udp_sessions.is_empty();
-        let sleep_dur = match (delay, has_active_flows) {
-            (Some(d), _) => Some(Duration::from_millis(d.total_millis().max(1))),
-            (None, true) => Some(Duration::from_secs(15)),
-            (None, false) => None,
-        };
+        let has_pending_ctrl = !pending_ctrl.is_empty() && !ctrl_tx.is_closed();
+        let sleep_dur = compute_engine_sleep_dur(delay, has_active_flows, has_pending_ctrl);
 
         tokio::select! {
             biased;
@@ -2284,5 +2305,26 @@ mod tests {
             Some("coalesce.example.com")
         );
         assert!(dns_cache.lookup(&q2, Instant::now()).is_some());
+    }
+
+    #[test]
+    fn compute_engine_sleep_dur_respects_pending_ctrl_precondition() {
+        assert_eq!(compute_engine_sleep_dur(None, false, false), None);
+        assert_eq!(
+            compute_engine_sleep_dur(None, false, true),
+            Some(CTRL_FLUSH_RETRY_DELAY)
+        );
+        assert_eq!(
+            compute_engine_sleep_dur(None, true, true),
+            Some(CTRL_FLUSH_RETRY_DELAY)
+        );
+        assert_eq!(
+            compute_engine_sleep_dur(Some(SmolDuration::from_millis(5)), true, true),
+            Some(Duration::from_millis(5))
+        );
+        assert_eq!(
+            compute_engine_sleep_dur(Some(SmolDuration::from_millis(500)), false, true),
+            Some(CTRL_FLUSH_RETRY_DELAY)
+        );
     }
 }

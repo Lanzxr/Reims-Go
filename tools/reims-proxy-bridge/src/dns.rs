@@ -745,6 +745,11 @@ async fn resolve_dns_via_proxy_inner(
     }
     let mut resp = vec![0u8; resp_len];
     stream.read_exact(&mut resp).await?;
+    if (resp[2] & 0x80) == 0 || (query.len() >= 2 && resp[0..2] != query[0..2]) {
+        return Err(ProxyError::Protocol(
+            "upstream returned non-response or mismatched DNS transaction ID".into(),
+        ));
+    }
     Ok(resp)
 }
 
@@ -1094,5 +1099,72 @@ mod tests {
             .expect_err("blackholed post-CONNECT DNS query must time out");
         assert!(matches!(err, ProxyError::Timeout), "got {err:?}");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn resolve_dns_via_proxy_rejects_mismatched_txid_or_non_response() {
+        use crate::config::ProxyProtocol;
+        use tokio::net::TcpListener;
+
+        for bad_hdr in [[0x12, 0x34, 0x81, 0x80], [0x77, 0x77, 0x01, 0x00]] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = Vec::new();
+                let mut buf = [0u8; 256];
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = sock.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    req_buf.extend_from_slice(&buf[..n]);
+                }
+                let hdr_end = req_buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await;
+                let mut tcp_dns = req_buf[hdr_end..].to_vec();
+                while tcp_dns.len() < 2 {
+                    let n = sock.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    tcp_dns.extend_from_slice(&buf[..n]);
+                }
+                let qlen = u16::from_be_bytes([tcp_dns[0], tcp_dns[1]]) as usize;
+                while tcp_dns.len() < 2 + qlen {
+                    let n = sock.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    tcp_dns.extend_from_slice(&buf[..n]);
+                }
+                let mut fake_reply = vec![0u8; 12];
+                fake_reply[0..4].copy_from_slice(&bad_hdr);
+                let _ = sock.write_all(&(fake_reply.len() as u16).to_be_bytes()).await;
+                let _ = sock.write_all(&fake_reply).await;
+            });
+
+            let cfg = ProxyConfig {
+                protocol: ProxyProtocol::Http,
+                host: "127.0.0.1".to_string(),
+                port: addr.port(),
+                username: None,
+                password: None,
+                dns_mode: DnsMode::ProxyTcp,
+                dns_upstream: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
+                block_lan: true,
+                enable_udp: false,
+                connect_timeout_ms: 500,
+                reset_on_switch: true,
+            };
+            let q = sample_dns_query(0x7777, "bad-reply.example.com", QTYPE_A);
+            let err = resolve_dns_via_proxy(&q, &cfg)
+                .await
+                .expect_err("non-response or mismatched TX ID must fail");
+            assert!(matches!(err, ProxyError::Protocol(_)), "got {err:?}");
+            let _ = server.await;
+        }
     }
 }

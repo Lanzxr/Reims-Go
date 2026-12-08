@@ -1,6 +1,6 @@
 module github.com/Nwflower/reims-go
 
-go 1.26.0
+go 1.27.4
 
 require (
 	github.com/Microsoft/go-winio v0.6.2
@@ -10,6 +10,7 @@ require (
 	github.com/wailsapp/wails/v2 v2.17.1
 	golang.org/x/net v0.60.0
 	golang.org/x/sys v0.48.0
+	gvisor.dev/gvisor v0.0.0-20261208025534-477588b4b4be
 )
 
 require (
@@ -18,6 +19,7 @@ require (
 	github.com/gabriel-vasile/mimetype v1.4.16 // indirect
 	github.com/go-ole/go-ole v1.3.0 // indirect
 	github.com/godbus/dbus/v5 v5.1.0 // indirect
+	github.com/google/btree v1.1.2 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/gorilla/websocket v1.5.3 // indirect
 	github.com/jchv/go-winloader v0.0.0-20210711035445-715c2860da7e // indirect
@@ -38,5 +40,7 @@ require (
 	github.com/valyala/fasttemplate v1.2.2 // indirect
 	github.com/wailsapp/go-webview2 v1.0.22 // indirect
 	golang.org/x/crypto v0.57.0 // indirect
+	golang.org/x/exp v0.0.0-20250711185948-6ae5c78190dc // indirect
 	golang.org/x/text v0.42.0 // indirect
+	golang.org/x/time v0.15.0 // indirect
 )

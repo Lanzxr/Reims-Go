@@ -18,7 +18,6 @@ import (
 	"github.com/Nwflower/reims-go/internal/macos/reims"
 	"github.com/Nwflower/reims-go/internal/networkmsg"
 	"github.com/Nwflower/reims-go/internal/packetbridge"
-	"github.com/Nwflower/reims-go/internal/proxybridge"
 	rt "github.com/Nwflower/reims-go/internal/runtime"
 	"github.com/Nwflower/reims-go/internal/vmstart"
 )
@@ -300,9 +299,6 @@ func (a *App) prepareCreateNetwork(ctx context.Context, c networkControlClient, 
 	if opts.NetworkMode == "proxy" {
 		if !a.proxyPluginEnabled() {
 			return networkmsg.Error("proxy_plugin_disabled", nil)
-		}
-		if _, err := proxybridge.ResolveExecutable(a.currentDataRoot()); err != nil {
-			return err
 		}
 		_, err := a.proxyBridgeConfigForVM(opts.Name, "", "", "")
 		return err

@@ -21,7 +21,6 @@ import (
 	"github.com/Nwflower/reims-go/internal/packetbridge"
 	"github.com/Nwflower/reims-go/internal/plugin"
 	"github.com/Nwflower/reims-go/internal/plugin/builtin"
-	"github.com/Nwflower/reims-go/internal/proxybridge"
 	rt "github.com/Nwflower/reims-go/internal/runtime"
 )
 
@@ -479,9 +478,6 @@ func (a *App) GetVMNetworkPlan(name, mode, uplink string) (result VMNetworkPlan,
 	if mode == "proxy" {
 		if !a.proxyPluginEnabled() {
 			return result, networkmsg.Error("proxy_plugin_disabled", nil)
-		}
-		if _, err := proxybridge.ResolveExecutable(a.currentDataRoot()); err != nil {
-			return result, err
 		}
 		if _, err := a.proxyBridgeConfigForVM(name, "", "", ""); err != nil {
 			return result, err

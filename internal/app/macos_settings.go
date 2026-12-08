@@ -428,10 +428,6 @@ func (a *App) GetVMNetworkSettings(name string) (result VMNetworkSettings, err e
 			result.Ready = false
 			result.Notes = append(result.Notes, networkmsg.Text(a.locale(), "err.proxy_plugin_disabled"))
 		}
-		if _, err := proxybridge.ResolveExecutable(a.currentDataRoot()); err != nil {
-			result.Ready = false
-			result.Notes = append(result.Notes, networkmsg.Summary(err, a.locale()))
-		}
 		if err := a.checkProxyHostDNSConflict(d.Directory); err != nil {
 			result.Ready = false
 			result.Notes = append(result.Notes, networkmsg.Summary(err, a.locale()))
@@ -462,9 +458,6 @@ func (a *App) applyVMNetwork(parent context.Context, name, mode, uplink string) 
 	if mode == "proxy" {
 		if !a.proxyPluginEnabled() {
 			return VMNetworkSettings{}, networkmsg.Error("proxy_plugin_disabled", nil)
-		}
-		if _, err := proxybridge.ResolveExecutable(a.currentDataRoot()); err != nil {
-			return VMNetworkSettings{}, err
 		}
 		if _, err := a.proxyBridgeConfigForVM(name, "", "", ""); err != nil {
 			return VMNetworkSettings{}, err

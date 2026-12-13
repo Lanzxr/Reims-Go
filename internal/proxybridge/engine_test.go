@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Nwflower/reims-go/internal/testutil/socketdir"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
@@ -143,11 +144,14 @@ func (g *testGuestStack) close() {
 
 func shortTempSocket(t *testing.T, name string) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "pb-*")
-	if err != nil {
-		t.Fatal(err)
+	dir := socketdir.New(t)
+	if len(dir) > 76 {
+		if cwd, err := os.Getwd(); err == nil {
+			if rel, err := filepath.Rel(cwd, dir); err == nil && len(rel) < len(dir) {
+				dir = rel
+			}
+		}
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	return filepath.Join(dir, name)
 }
 

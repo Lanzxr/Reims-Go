@@ -76,7 +76,7 @@ func TestOpenRequiresPeerAuthUnlessExplicitlyAllowed(t *testing.T) {
 }
 
 func TestOpenEnsureUpdateAndClose(t *testing.T) {
-	sock := filepath.Join(t.TempDir(), "proxy.sock")
+	sock := shortTempSocket(t, "p.sock")
 	var mu sync.Mutex
 	var logs []string
 
@@ -166,7 +166,7 @@ func TestOpenEnsureUpdateAndClose(t *testing.T) {
 }
 
 func TestCloseSkipsUnlinkWhenNewerBridgeOwnsSocket(t *testing.T) {
-	sock := filepath.Join(t.TempDir(), "reused.sock")
+	sock := shortTempSocket(t, "r.sock")
 	b1, err := Open(Config{
 		Protocol:             "socks5",
 		Host:                 "127.0.0.1",
@@ -199,7 +199,7 @@ func TestCloseSkipsUnlinkWhenNewerBridgeOwnsSocket(t *testing.T) {
 }
 
 func TestBridgeMarksInactiveOnAcceptLoopFailure(t *testing.T) {
-	sock := filepath.Join(t.TempDir(), "accept-fail.sock")
+	sock := shortTempSocket(t, "f.sock")
 	b, err := Open(Config{
 		Protocol:             "socks5",
 		Host:                 "127.0.0.1",

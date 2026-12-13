@@ -152,16 +152,16 @@ export const VMInspectorConfig: React.FC<Props> = ({
 
   // Network state (independent transaction domain)
   const [netInfo, setNetInfo] = useState<VMNetworkSettings | null>(null)
-  const [netMode, setNetMode] = useState<'off' | 'nat' | 'bridge'>(
-    matchedDetail?.network_mode === 'bridge' ? 'bridge' : matchedDetail?.network ? 'nat' : 'off',
+  const [netMode, setNetMode] = useState<'off' | 'nat' | 'bridge' | 'proxy'>(
+    matchedDetail?.network_mode === 'bridge' ? 'bridge' : matchedDetail?.network_mode === 'proxy' ? 'proxy' : matchedDetail?.network ? 'nat' : 'off',
   )
   const [netUplink, setNetUplink] = useState('')
   const [netApplying, setNetApplying] = useState(false)
   const [netError, setNetError] = useState<ParsedAppError | null>(null)
   const [netDepRefresh, setNetDepRefresh] = useState(0)
-  const prevNetBaseRef = useRef<{ vmKey: string; mode: 'off' | 'nat' | 'bridge'; uplink: string }>({
+  const prevNetBaseRef = useRef<{ vmKey: string; mode: 'off' | 'nat' | 'bridge' | 'proxy'; uplink: string }>({
     vmKey: `${driverID}:${vmName}`,
-    mode: matchedDetail?.network_mode === 'bridge' ? 'bridge' : matchedDetail?.network ? 'nat' : 'off',
+    mode: matchedDetail?.network_mode === 'bridge' ? 'bridge' : matchedDetail?.network_mode === 'proxy' ? 'proxy' : matchedDetail?.network ? 'nat' : 'off',
     uplink: '',
   })
 
@@ -182,7 +182,7 @@ export const VMInspectorConfig: React.FC<Props> = ({
       return
     }
     if (switchedVM) {
-      const initMode = matchedDetail.network_mode === 'bridge' ? 'bridge' : matchedDetail.network ? 'nat' : 'off'
+      const initMode = matchedDetail.network_mode === 'bridge' ? 'bridge' : matchedDetail.network_mode === 'proxy' ? 'proxy' : matchedDetail.network ? 'nat' : 'off'
       setNetMode(initMode)
       setNetUplink('')
       prevNetBaseRef.current = { vmKey: nextVMKey, mode: initMode, uplink: '' }
@@ -193,7 +193,7 @@ export const VMInspectorConfig: React.FC<Props> = ({
         if (!live || !res) return
         setNetInfo(res)
         setNetDepRefresh((v) => v + 1)
-        const m: 'off' | 'nat' | 'bridge' = res.mode === 'bridge' ? 'bridge' : res.mode === 'off' ? 'off' : 'nat'
+        const m: 'off' | 'nat' | 'bridge' | 'proxy' = res.mode === 'bridge' ? 'bridge' : res.mode === 'proxy' ? 'proxy' : res.mode === 'off' ? 'off' : 'nat'
         const firstUp = res.adapters?.find((a) => a.status === 'Up')?.guid || res.adapters?.[0]?.guid || ''
         const nextUplink = res.uplink_guid || firstUp
         const prevNet = prevNetBaseRef.current
@@ -220,13 +220,13 @@ export const VMInspectorConfig: React.FC<Props> = ({
     matchedDetail?.name ?? '',
     netMode,
     netUplink,
-    !!matchedDetail && !!netInfo && netMode === 'bridge' && !netIsCustom,
+    !!matchedDetail && !!netInfo && (netMode === 'bridge' || netMode === 'proxy') && !netIsCustom,
     `${netDepRefresh}:${locale}`,
   )
 
   const baseNetMode = netInfo
-    ? (netInfo.mode === 'bridge' ? 'bridge' : netInfo.mode === 'off' ? 'off' : 'nat')
-    : (matchedDetail?.network_mode === 'bridge' ? 'bridge' : matchedDetail?.network ? 'nat' : 'off')
+    ? (netInfo.mode === 'bridge' ? 'bridge' : netInfo.mode === 'proxy' ? 'proxy' : netInfo.mode === 'off' ? 'off' : 'nat')
+    : (matchedDetail?.network_mode === 'bridge' ? 'bridge' : matchedDetail?.network_mode === 'proxy' ? 'proxy' : matchedDetail?.network ? 'nat' : 'off')
   const baseNetUplink = netInfo?.uplink_guid ?? ''
   const netDirty = !!matchedDetail && !!netInfo && !netIsCustom && (
     netMode !== baseNetMode || (netMode === 'bridge' && netUplink !== baseNetUplink)
@@ -503,25 +503,27 @@ export const VMInspectorConfig: React.FC<Props> = ({
           <div className="insp-field-block">
             <div className="insp-field-top">
               <span className="insp-field-label">{tr('inspectorFieldNetMode')}</span>
-              <Segmented
-                label={tr('inspectorFieldNetMode')}
-                value={netMode}
-                options={[
-                  { value: 'off', label: tr('netOff'), disabled: netModeDisabled },
-                  { value: 'nat', label: 'NAT', disabled: netModeDisabled },
-                  { value: 'bridge', label: tr('netBridge'), disabled: netModeDisabled },
-                ]}
-                onChange={(v) => {
-                  const next = v as 'off' | 'nat' | 'bridge'
-                  setNetMode(next)
-                  setNetError(null)
-                  if (next === 'bridge' && !netUplink) {
-                    const firstUp = netInfo?.adapters?.find((a) => a.status === 'Up')?.guid || netInfo?.adapters?.[0]?.guid || ''
-                    setNetUplink(firstUp)
-                  }
-                }}
-              />
             </div>
+            <Segmented
+              label={tr('inspectorFieldNetMode')}
+              value={netMode}
+              wide
+              options={[
+                { value: 'off', label: tr('off'), disabled: netModeDisabled },
+                { value: 'nat', label: tr('networkNAT'), disabled: netModeDisabled },
+                { value: 'bridge', label: tr('networkBridge'), disabled: netModeDisabled },
+                { value: 'proxy', label: tr('networkProxy'), disabled: netModeDisabled },
+              ]}
+              onChange={(v) => {
+                const next = v as 'off' | 'nat' | 'bridge' | 'proxy'
+                setNetMode(next)
+                setNetError(null)
+                if (next === 'bridge' && !netUplink) {
+                  const firstUp = netInfo?.adapters?.find((a) => a.status === 'Up')?.guid || netInfo?.adapters?.[0]?.guid || ''
+                  setNetUplink(firstUp)
+                }
+              }}
+            />
             {netIsCustom && <div className="insp-field-hint">{tr('bridgeCustom')}</div>}
             {!netIsCustom && netActive && <div className="insp-field-hint">{tr('bridgeStopFirst')}</div>}
           </div>
@@ -546,6 +548,12 @@ export const VMInspectorConfig: React.FC<Props> = ({
             </div>
           )}
 
+          {netMode === 'proxy' && !netIsCustom && (
+            <div className="insp-field-block has-sep">
+              <div className="insp-field-hint">{tr('proxyModeHint')}</div>
+            </div>
+          )}
+
           {netMode === 'bridge' && !netIsCustom && plan && (
             <div className="insp-net-extra has-sep">
               <NpcapDependency
@@ -561,7 +569,7 @@ export const VMInspectorConfig: React.FC<Props> = ({
           {(netInfo?.recovery_pending || planning || planError || netError || (netInfo?.notes && netInfo.notes.length > 0)) && (
             <div className="insp-field-block has-sep">
               {netInfo?.recovery_pending && <div className="notice notice-warn" role="status">{tr('bridgeRecoveryPending')}</div>}
-              {planning && <div className="insp-field-hint" role="status">{tr('bridgePlanPending')}</div>}
+              {planning && <div className="insp-field-hint" role="status">{tr(netMode === 'proxy' ? 'proxyPlanPending' : 'bridgePlanPending')}</div>}
               <NetworkErrorNotice error={planError} locale={locale} />
               {netInfo?.notes?.map((note) => <div key={note} className="insp-field-hint">{note}</div>)}
               <NetworkErrorNotice error={netError} locale={locale} />

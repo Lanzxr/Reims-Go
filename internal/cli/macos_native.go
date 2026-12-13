@@ -84,10 +84,10 @@ func requireDirectNetwork(vm driver.VMInfo) error {
 }
 
 func checkDirectBridge(dir, mode, extra string) error {
-	if mode == "bridge" || reims.PacketBridgeSocket(extra) != "" || reims.PacketBridgePort(extra) > 0 {
+	if mode == "bridge" || mode == "proxy" || reims.PacketBridgeSocket(extra) != "" || reims.PacketBridgePort(extra) > 0 || reims.ProxyBridgeSocket(extra) != "" {
 		return networkmsg.Error("cli_managed_required", nil)
 	}
-	if !strings.Contains(extra, reims.PacketBridgeID) {
+	if !strings.Contains(extra, reims.PacketBridgeID) && !strings.Contains(extra, reims.ProxyBridgeID) {
 		return nil
 	}
 	record, err := reims.ReadNetworkRecord(dir)

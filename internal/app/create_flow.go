@@ -48,13 +48,7 @@ func (a *App) createVMFlow(opts reims.CreateOpts, connectedDisplays func() []hos
 	if issues := a.validateCreate(createCtx, opts); len(issues) > 0 {
 		return fmt.Errorf("%s", issues[0].Message)
 	}
-	if opts.NetworkMode != "" {
-		enabled := opts.NetworkMode != "off"
-		opts.Network = &enabled
-	}
-	if opts.NetworkMode == "bridge" {
-		opts.SSHPort = 0
-	}
+	opts = normalizeCreateNetworkOpts(opts)
 	cfgCopy := a.runtimeConfig()
 	active, err := rt.ResolveActive(&cfgCopy)
 	if err != nil {
@@ -276,11 +270,15 @@ func (a *App) createVMFlow(opts reims.CreateOpts, connectedDisplays func() []hos
 			a.emitVMLog(opts.Name, fmt.Sprintf("Warning: could not apply macOS language (%s): %v", guestLang, lerr))
 		}
 	}
-	if opts.NetworkMode == "bridge" {
-		if _, networkErr := a.applyVMNetwork(ctx, opts.Name, "bridge", opts.UplinkGUID); networkErr != nil {
-			err = networkmsg.Error("create_bridge_pending", networkErr, "name", opts.Name)
+	if opts.NetworkMode == "bridge" || opts.NetworkMode == "proxy" {
+		if _, networkErr := a.applyVMNetwork(ctx, opts.Name, opts.NetworkMode, opts.UplinkGUID); networkErr != nil {
+			errKey, logKey := "create_bridge_pending", "log.create_bridge_failed"
+			if opts.NetworkMode == "proxy" {
+				errKey, logKey = "create_proxy_pending", "log.create_proxy_failed"
+			}
+			err = networkmsg.Error(errKey, networkErr, "name", opts.Name)
 			finishTask(err)
-			a.emitVMLog(opts.Name, networkmsg.Text(a.locale(), "log.create_bridge_failed")+" "+networkmsg.Localize(networkErr, a.locale()).Error())
+			a.emitVMLog(opts.Name, networkmsg.Text(a.locale(), logKey)+" "+networkmsg.Localize(networkErr, a.locale()).Error())
 			a.wakePoll()
 			a.emitStateChanged()
 			return err
@@ -294,6 +292,17 @@ func (a *App) createVMFlow(opts reims.CreateOpts, connectedDisplays func() []hos
 		return a.StartVM(driver.BuiltinReimsMacOSDriverID, opts.Name)
 	}
 	return nil
+}
+
+func normalizeCreateNetworkOpts(opts reims.CreateOpts) reims.CreateOpts {
+	if opts.NetworkMode != "" {
+		enabled := opts.NetworkMode == "nat"
+		opts.Network = &enabled
+	}
+	if opts.NetworkMode == "off" || opts.NetworkMode == "bridge" || opts.NetworkMode == "proxy" {
+		opts.SSHPort = 0
+	}
+	return opts
 }
 
 func createInstallerTarget(opts reims.CreateOpts) (kind, version string) {
@@ -313,8 +322,15 @@ func createInstallerTarget(opts reims.CreateOpts) (kind, version string) {
 	return "online", v
 }
 
-// 在分配磁盘前准备依赖，真正应用时仍重新检查出口。
+// 在分配磁盘前准备依赖，真正应用时仍重新检查出口或代理组件。
 func (a *App) prepareCreateNetwork(ctx context.Context, c networkControlClient, opts reims.CreateOpts) error {
+	if opts.NetworkMode == "proxy" {
+		if !a.proxyPluginEnabled() {
+			return networkmsg.Error("proxy_plugin_disabled", nil)
+		}
+		_, err := a.proxyBridgeConfigForVM(opts.Name, "", "", "")
+		return err
+	}
 	if opts.NetworkMode != "bridge" {
 		return nil
 	}

@@ -7,6 +7,7 @@ import (
 
 	"github.com/Nwflower/reims-go/internal/config"
 	"github.com/Nwflower/reims-go/internal/guesttools"
+	"github.com/Nwflower/reims-go/internal/networkmsg"
 )
 
 func (a *App) hostDNSConfigLocked() guesttools.HostDNSConfig {
@@ -100,6 +101,9 @@ func (a *App) SetGuestToolsHostDNS(name string, enabled bool) error {
 	}
 	if err := requireGuestToolsVM(d.Directory); err != nil {
 		return err
+	}
+	if enabled && d.NetworkMode == "proxy" {
+		return networkmsg.Localize(networkmsg.Error("proxy_host_dns_conflict", nil), a.locale())
 	}
 	if !enabled {
 		live := srv.Status(d.Name, 45*time.Second)

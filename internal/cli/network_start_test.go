@@ -35,9 +35,9 @@ func TestDirectBridgeStartAndResumeAreRejected(t *testing.T) {
 	if err := checkDirectBridge(dir, "custom", "-netdev user,id=other -device virtio-net-pci,netdev=other"); err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"bridge", "nat", "off"} {
+	for _, mode := range []string{"bridge", "proxy", "nat", "off"} {
 		err := requireDirectNetwork(driver.VMInfo{DriverID: driver.BuiltinReimsMacOSDriverID, DriverData: map[string]any{"network_mode": mode}})
-		if (err != nil) != (mode == "bridge") {
+		if (err != nil) != (mode == "bridge" || mode == "proxy") {
 			t.Errorf("直接启动 %s: %v", mode, err)
 		}
 	}

@@ -142,10 +142,12 @@ export const CreateWizard: React.FC<Props> = ({
     opts.name.trim(),
     networkMode,
     opts.uplink_guid ?? '',
-    legacyDriver && step === SUMMARY_STEP && networkMode === 'bridge',
+    legacyDriver && step === SUMMARY_STEP && (networkMode === 'bridge' || networkMode === 'proxy'),
     `${dependencyRefresh}:${locale}`,
   )
-  const networkBlocked = networkMode === 'bridge' && (networkPlanning || !!networkPlanError || !networkPlan || !opts.uplink_guid)
+  const networkBlocked =
+    (networkMode === 'bridge' && (networkPlanning || !!networkPlanError || !networkPlan || !opts.uplink_guid)) ||
+    (networkMode === 'proxy' && (networkPlanning || !!networkPlanError || !networkPlan))
 
   useEffect(() => {
     if (!legacyDriver || step !== SUMMARY_STEP || networkMode !== 'bridge') return
@@ -183,7 +185,7 @@ export const CreateWizard: React.FC<Props> = ({
   const toggleBorderless = (borderless: boolean) => {
     set(toggleWizardBorderless({ borderless, opts, host, fixedModeSupported, windowPresets, fullscreenPresets }))
   }
-  const handleNetworkMode = (mode: 'off' | 'nat' | 'bridge') => {
+  const handleNetworkMode = (mode: 'off' | 'nat' | 'bridge' | 'proxy') => {
     setNetworkTouched(true)
     set({ network_mode: mode, network: mode !== 'off', ssh_port: mode === 'nat' ? opts.ssh_port : 0 })
   }

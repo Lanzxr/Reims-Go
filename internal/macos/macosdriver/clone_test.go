@@ -1,6 +1,22 @@
 package macosdriver
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/Nwflower/reims-go/internal/macos/reims"
+)
+
+func TestCloneNetworkPolicy(t *testing.T) {
+	if net, port := cloneNetworkPolicy(reims.VMDetail{NetworkMode: "proxy", Network: true}, 2223); net || port != 0 {
+		t.Fatalf("proxy clone got (%v, %d), want (false, 0) to preserve kill-switch isolation", net, port)
+	}
+	if net, port := cloneNetworkPolicy(reims.VMDetail{NetworkMode: "bridge", Network: false}, 0); !net || port != 0 {
+		t.Fatalf("bridge clone got (%v, %d), want (true, 0)", net, port)
+	}
+	if net, port := cloneNetworkPolicy(reims.VMDetail{NetworkMode: "nat", Network: true}, 2223); !net || port != 2223 {
+		t.Fatalf("nat clone got (%v, %d), want (true, 2223)", net, port)
+	}
+}
 
 func TestCloneSSHPort(t *testing.T) {
 	never := func(int) bool { return false }

@@ -1,6 +1,6 @@
 {
   "bridgeCreateCommandHint": "This command creates the base configuration; the manager applies bridging afterward. Running this command alone does not configure the host uplink.",
-  "netBridge": "Bridged network",
+  "proxyCreateCommandHint": "This command creates the base configuration; the manager applies proxy isolation afterward. Running this command alone does not start the proxy bridge.",
   "showWindow": "Show window",
   "enterFullscreen": "Enter full screen",
   "exitFullscreen": "Exit full screen",
@@ -209,7 +209,6 @@
   "toastFileDelivered": "Sent {name}",
   "toastPreventSleepOn": "Prevent-sleep guard enabled",
   "toastPreventSleepOff": "Prevent-sleep guard disabled",
-  "netOff": "No network",
   "specCPUTip": {
     "message": "{n, plural, one {# processor core} other {# processor cores}}",
     "$comment": "虚拟机配置规格栏 CPU 悬停说明（停机态）"

@@ -440,7 +440,7 @@ export const SettingsModal: React.FC<Props> = ({
       <StorageSettingsPane
         locale={locale} host={host} detail={detail} stats={stats} form={form} base={base}
         running={running} busy={busy} changedCount={changed.length} diskCacheSupported={diskCacheSupported}
-        toolsVersion={toolsVersion} disk={disk} drives={drives} folders={folders}
+        toolsVersion={toolsVersion} disk={disk} drives={drives} folders={folders} plugins={plugins}
         dirty={dirty} reset={reset} issueOf={issueOf} rowProps={rowProps} set={set}
         setBusy={setBusy} setErr={setErr} onCopy={onCopy} onSaved={() => onSaved()} onDevicesChanged={onDiskChanged}
       />

@@ -54,24 +54,27 @@
 1. 从 `internal/proxybridge/config.go`、`bridge.go` 及 `internal/app/proxy_bridge.go` 移除不再使用的 `DataRoot`、`ErrUpdateQueued` 与 `DesiredConfig()`，并移除对应已废弃的多语言键 `network.log.proxy_hotswitch_queued`。
 2. 更新 `internal/plugin/builtin/builtin.go` 中 `password` 字段说明，去除原外部进程管道与平台特定 API 描述，准确反映当前纯 Go 内存直读方式。
 
-## 4. 后续同步上游主仓工作流
+## 4. 个人 Fork 独立维护、自动构建与上游同步工作流
 
-个人 Fork 的 `main` 分支保持与上游 `origin/main` 线性同步，`feat/proxy-bridge-go` 长期承载代理隔离特性：
+本仓库已切换为个人独立维护模式：不再向上游提交 PR，`origin` 指向个人 Fork（`Lanzxr/Reims-Go`），`upstream` 指向原仓库（`Nwflower/Reims-Go` 且推送地址设为 `DISABLED` 防误推）。
+
+- 自动构建发布工作流：[fork-build.yml](../.github/workflows/fork-build.yml)，在推送到 `feat/proxy-bridge-go` 或手动触发时仅在 `Lanzxr/Reims-Go` 运行完整 Windows x64 + macOS ARM64 测试与打包，并滚动发布到个人 Fork 的 `proxy-dev` 预发布版本。
+- 本地一键同步脚本：[sync-upstream.ps1](../scripts/sync-upstream.ps1)，安全拉取 `upstream/main`、更新 `origin/main` 并将 `feat/proxy-bridge-go` 变基推送到 `origin`。
+
+手工命令如下：
 
 ```powershell
-# 1. 拉取上游与 Fork 最新引用
+# 一键从 upstream/main 同步、校验并推送到个人 Fork（触发 Fork Build & Release）
+powershell -File ./scripts/sync-upstream.ps1 -Verify
+
+# 或手动执行：
+git fetch upstream
 git fetch origin
-git fetch fork
-
-# 2. 保持 fork/main 与上游主仓一致
-git checkout main
-git merge --ff-only origin/main
-git push fork main
-
-# 3. 将特性分支变基到最新上游 main 并推送到个人 Fork
+git branch -f main upstream/main
+git push origin main
 git checkout feat/proxy-bridge-go
-git rebase origin/main
-git push --force-with-lease fork feat/proxy-bridge-go
+git rebase upstream/main
+git push --force-with-lease origin feat/proxy-bridge-go
 ```
 
 每次变基后执行仓库完整校验矩阵，确认文档、国际化、架构约束与跨平台构建全绿：

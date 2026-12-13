@@ -196,7 +196,7 @@ func (e *engine) runUDPSession(
 			sess.mu.Unlock()
 
 			spoofSrc := key.dstIP
-			if !isFake && !remoteSrc.isDomain && remoteSrc.ip.Is4() {
+			if !isFake && sess.pinnedDomain == "" && !remoteSrc.isDomain && remoteSrc.ip.Is4() {
 				spoofSrc = remoteSrc.ip
 			}
 			frame, ok := buildUDPIPv4EthFrame(

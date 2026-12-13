@@ -396,3 +396,86 @@ func TestProxyTCPDNSRefuseFormerrCoalesceAndEpochIsolation(t *testing.T) {
 		t.Fatalf("unexpected decoded SOCKS5 UDP: %+v %q %v", decodedTarget, body, err)
 	}
 }
+
+func TestTCPDNSPopulatesDomainCacheAndPreservesLargeReply(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	dialCount := 0
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			dialCount++
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				r := bufio.NewReader(conn)
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if line == "\r\n" {
+						break
+					}
+				}
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				var hdr [2]byte
+				if _, err := io.ReadFull(r, hdr[:]); err != nil {
+					return
+				}
+				qlen := int(binary.BigEndian.Uint16(hdr[:]))
+				q := make([]byte, qlen)
+				if _, err := io.ReadFull(r, q); err != nil {
+					return
+				}
+				rep, _ := buildIPReply(q, netip.MustParseAddr("93.184.216.99"), 60)
+				out := make([]byte, 2+len(rep))
+				binary.BigEndian.PutUint16(out[:2], uint16(len(rep)))
+				copy(out[2:], rep)
+				_, _ = conn.Write(out)
+			}(c)
+		}
+	}()
+
+	cfg := Config{
+		Protocol:    "http",
+		Host:        "127.0.0.1",
+		Port:        ln.Addr().(*net.TCPAddr).Port,
+		DNSMode:     "proxy_tcp",
+		DNSUpstream: "1.1.1.1:53",
+	}
+	eng := newEngine(cfg, nil)
+	q1 := buildTestDNSQuery(0x7788, "tcpdns.example.com", qtypeA)
+	rep1, ok := eng.resolveGatewayDNSTCPQuery(context.Background(), q1)
+	if !ok || binary.BigEndian.Uint16(rep1[0:2]) != 0x7788 {
+		t.Fatalf("unexpected TCP DNS reply ok=%v len=%d", ok, len(rep1))
+	}
+	dom, cachedOK := eng.domainCache.get(netip.MustParseAddr("93.184.216.99"))
+	if !cachedOK || dom != "tcpdns.example.com" {
+		t.Fatalf("expected domainCache populated from TCP DNS, got %q (%v)", dom, cachedOK)
+	}
+
+	// Second query hits dnsCache with rewritten TX ID and 0 additional proxy dials.
+	q2 := buildTestDNSQuery(0x7799, "tcpdns.example.com", qtypeA)
+	rep2, ok := eng.resolveGatewayDNSTCPQuery(context.Background(), q2)
+	if !ok || binary.BigEndian.Uint16(rep2[0:2]) != 0x7799 {
+		t.Fatalf("expected cached TCP DNS reply with TX 0x7799, got ok=%v", ok)
+	}
+	if dialCount != 1 {
+		t.Fatalf("expected 1 upstream proxy dial before cache hit, got %d", dialCount)
+	}
+
+	// Oversized TCP DNS reply (> maxUDPDNSReplyLen) must NOT be truncated with TC=1 over TCP.
+	largeRaw, _ := buildIPReply(q1, netip.MustParseAddr("93.184.216.99"), 60)
+	largeRaw = append(largeRaw, make([]byte, maxUDPDNSReplyLen)...)
+	adaptedTCP, ok := adaptDNSReplyMaxLen(q2, largeRaw, maxTCPDNSMsgLen)
+	if !ok || len(adaptedTCP) != len(largeRaw) || (adaptedTCP[2]&0x02) != 0 {
+		t.Fatalf("expected untruncated TCP reply, got ok=%v len=%d flags=%#x", ok, len(adaptedTCP), adaptedTCP[2])
+	}
+}

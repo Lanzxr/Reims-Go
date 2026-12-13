@@ -578,8 +578,8 @@ func defProxyBridge(ver string, cb HostCallbacks, desiredFn func(string, bool) b
 						Type:  "string",
 						Title: plugin.LocalizedText{ZhCN: "代理密码", EnUS: "Password"},
 						Description: plugin.LocalizedText{
-							ZhCN: "使用 Windows DPAPI 加密保存，仅经由匿名管道下发给网关进程",
-							EnUS: "Stored encrypted via Windows DPAPI and delivered only over private stdin pipe",
+							ZhCN: "保存在受保护的插件密钥存储中，仅在内存中用于代理认证",
+							EnUS: "Stored in protected plugin secret storage and used in memory for proxy authentication",
 						},
 						Default: "",
 						Secret:  true,

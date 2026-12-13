@@ -35,7 +35,6 @@ type Config struct {
 	VMDir                string
 	QEMUPath             string
 	AllowUnauthenticated bool
-	DataRoot             string
 }
 
 // Validate normalizes defaults and checks proxy/DNS parameters without leaking
@@ -81,7 +80,6 @@ func Validate(cfg Config) (Config, error) {
 	cfg.SocketPath = strings.TrimSpace(cfg.SocketPath)
 	cfg.VMDir = strings.TrimSpace(cfg.VMDir)
 	cfg.QEMUPath = strings.TrimSpace(cfg.QEMUPath)
-	cfg.DataRoot = strings.TrimSpace(cfg.DataRoot)
 	return cfg, nil
 }
 

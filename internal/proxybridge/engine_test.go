@@ -572,3 +572,88 @@ func TestHardeningRelayIdleStreamingPreDialCancelHTTPBoundsAndFragmentDrop(t *te
 		t.Fatal("expected parseIPv4Header to reject fragmented IPv4 packet")
 	}
 }
+
+func TestUDPPinnedDomainPreservesGuestDstIP(t *testing.T) {
+	udpRelay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = udpRelay.Close() }()
+	udpAddr := udpRelay.LocalAddr().(*net.UDPAddr)
+
+	ctrlLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ctrlLn.Close() }()
+
+	go func() {
+		for {
+			c, err := ctrlLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				hdr := make([]byte, 3)
+				_, _ = io.ReadFull(conn, hdr)
+				_, _ = conn.Write([]byte{0x05, 0x00})
+				req := make([]byte, 10)
+				if _, err := io.ReadFull(conn, req); err != nil {
+					return
+				}
+				rep := []byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, byte(udpAddr.Port >> 8), byte(udpAddr.Port)}
+				_, _ = conn.Write(rep)
+				time.Sleep(time.Second)
+			}(c)
+		}
+	}()
+
+	go func() {
+		buf := make([]byte, 2048)
+		n, peer, err := udpRelay.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		_, body, err := decodeSOCKS5UDPDatagram(buf[:n])
+		if err != nil {
+			return
+		}
+		// Upstream proxy responds from a DIFFERENT IPv4 address (203.0.113.5) rather than domain.
+		resp, _ := encodeSOCKS5UDPDatagram(proxyTarget{ip: netip.MustParseAddr("203.0.113.5"), port: 443}, append(body, "-ACK"...))
+		_, _ = udpRelay.WriteToUDP(resp, peer)
+	}()
+
+	sockPath := shortTempSocket(t, "pin.sock")
+	b, err := Open(Config{
+		Protocol:             "socks5",
+		Host:                 "127.0.0.1",
+		Port:                 ctrlLn.Addr().(*net.TCPAddr).Port,
+		EnableUDP:            true,
+		DNSMode:              "proxy_tcp",
+		DNSUpstream:          "1.1.1.1:53",
+		GuestMAC:             "52:54:00:aa:bb:cc",
+		SocketPath:           sockPath,
+		AllowUnauthenticated: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	// Pre-populate DomainCache in proxy_tcp mode so dstIP resolves to pinnedDomain.
+	pinnedIP := netip.MustParseAddr("198.51.100.10")
+	dnsQuery := buildTestDNSQuery(0x4242, "pinned.udp.test", qtypeA)
+	dnsResp, _ := buildIPReply(dnsQuery, pinnedIP, 60)
+	b.eng.domainCache.recordResponse(dnsResp)
+
+	guest := startTestGuestStack(t, sockPath)
+	defer guest.close()
+
+	pkt, _ := buildUDPIPv4EthFrame(testGuestMAC, testGatewayMAC, [4]byte{10, 77, 0, 2}, [4]byte{198, 51, 100, 10}, 56001, 443, []byte("QUIC"))
+	guest.sendRaw(t, pkt)
+	reply := guest.recvFrame(t, 3*time.Second)
+	if [4]byte(reply[14+12:14+16]) != [4]byte{198, 51, 100, 10} {
+		t.Fatalf("expected pinned domain reply source 198.51.100.10, got %v", reply[14+12:14+16])
+	}
+}

@@ -289,18 +289,25 @@ func isSafeRoutableDomain(domain string) bool {
 }
 
 func adaptDNSReply(query, rawReply []byte) ([]byte, bool) {
+	return adaptDNSReplyMaxLen(query, rawReply, maxUDPDNSReplyLen)
+}
+
+func adaptDNSReplyMaxLen(query, rawReply []byte, maxLen int) ([]byte, bool) {
 	q, ok := parseDNSQuery(query)
 	if !ok {
 		return nil, false
 	}
-	if len(rawReply) > maxUDPDNSReplyLen {
-		truncated, ok := buildTruncatedReply(rawReply)
-		if !ok {
-			return nil, false
+	if maxLen > 0 && len(rawReply) > maxLen {
+		if maxLen <= maxUDPDNSReplyLen {
+			truncated, ok := buildTruncatedReply(rawReply)
+			if !ok {
+				return nil, false
+			}
+			copy(truncated[0:2], query[0:2])
+			truncated[2] = (truncated[2] &^ 0x01) | (query[2] & 0x01)
+			return truncated, true
 		}
-		copy(truncated[0:2], query[0:2])
-		truncated[2] = (truncated[2] &^ 0x01) | (query[2] & 0x01)
-		return truncated, true
+		return nil, false
 	}
 	if len(rawReply) < 12 || (rawReply[2]&0x80) == 0 {
 		return nil, false

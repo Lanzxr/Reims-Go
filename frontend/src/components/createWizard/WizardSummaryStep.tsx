@@ -37,7 +37,7 @@ interface Props {
   windowPresets: FullscreenDisplayPreset[]
   activePresets: FullscreenDisplayPreset[]
   autoPreset: FullscreenDisplayPreset
-  networkMode: 'off' | 'nat' | 'bridge'
+  networkMode: 'off' | 'nat' | 'bridge' | 'proxy'
   networkAdapters: VMNetworkSettings['adapters'] | null
   networkError: ParsedAppError | null
   networkPlan: VMNetworkPlan | null
@@ -56,7 +56,7 @@ interface Props {
   onChangeGraphics: (graphics: CreateOpts['graphics']) => void
   onSelectResolution: (value: string) => void
   onToggleBorderless: (borderless: boolean) => void
-  onNetworkMode: (mode: 'off' | 'nat' | 'bridge') => void
+  onNetworkMode: (mode: 'off' | 'nat' | 'bridge' | 'proxy') => void
   onDependencyBusy: (busy: boolean) => void
   onDependencyInstalled: () => void
   onPickDir: () => void
@@ -131,9 +131,11 @@ export const WizardSummaryStep: React.FC<Props> = ({
   const uplinkName = networkAdapters?.find((a) => a.guid === opts.uplink_guid)?.name
   const netSummary = networkMode === 'bridge'
     ? (uplinkName ? `${tr('networkBridge')} · ${uplinkName}` : tr('networkBridge'))
-    : networkMode === 'nat'
-      ? (opts.ssh_port ? `${tr('networkNAT')} · SSH ${opts.ssh_port}` : tr('networkNAT'))
-      : tr('off')
+    : networkMode === 'proxy'
+      ? tr('networkProxy')
+      : networkMode === 'nat'
+        ? (opts.ssh_port ? `${tr('networkNAT')} · SSH ${opts.ssh_port}` : tr('networkNAT'))
+        : tr('off')
   const langSummary = guestLangLabel(locale, opts.guest_lang)
 
   const totalIssues = issues.length + provisionErrorCount

@@ -37,6 +37,7 @@ interface StoragePaneProps {
   disk: ReturnType<typeof useDiskMaintenance>
   drives: ReturnType<typeof useDriveShares>
   folders: ReturnType<typeof useSharedFolders>
+  plugins: ReturnType<typeof useVMPluginSettings>
   dirty: (f: Field) => boolean
   reset: (f: Field) => () => void
   issueOf: (f: Field) => string | undefined
@@ -63,6 +64,7 @@ export const StorageSettingsPane: React.FC<StoragePaneProps> = ({
   disk,
   drives,
   folders,
+  plugins,
   dirty,
   reset,
   issueOf,
@@ -149,16 +151,18 @@ export const StorageSettingsPane: React.FC<StoragePaneProps> = ({
         running={running}
         disabled={busy}
         stagedDirty={changedCount > 0}
+        pluginRefresh={plugins.saveTick}
         onBusy={setBusy}
         onSaved={onSaved}
       />
+      {detail.network_mode === 'proxy' && <VMPluginGroup locale={locale} group="network" state={plugins} />}
       <SetGroup>
         <SetRow
           {...rowProps('ssh_port')}
           title={tr('sshForward')}
           desc={sshOn ? <code className="inline-code">{sshCommand(form.ssh_port ?? 0)}</code> : tr('sshOffDesc')}
           disabled={!form.network}
-          reason={tr(detail.network_mode === 'bridge' ? 'sshNeedsNAT' : 'sshNeedsNetwork')}
+          reason={tr(detail.network_mode === 'bridge' || detail.network_mode === 'proxy' ? 'sshNeedsNAT' : 'sshNeedsNetwork')}
           control={
             <div className="hstack">
               {sshOn && (

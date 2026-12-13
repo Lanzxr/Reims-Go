@@ -2,13 +2,20 @@ package app
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/Nwflower/reims-go/internal/config"
+	"github.com/Nwflower/reims-go/internal/driver"
+	"github.com/Nwflower/reims-go/internal/guesttools"
 	"github.com/Nwflower/reims-go/internal/i18n"
+	"github.com/Nwflower/reims-go/internal/macos/reims"
 	"github.com/Nwflower/reims-go/internal/plugin"
 	"github.com/Nwflower/reims-go/internal/plugin/builtin"
+	"github.com/Nwflower/reims-go/internal/proxybridge"
 )
 
 func TestRunNetworkTransactionBranches(t *testing.T) {
@@ -115,6 +122,9 @@ func TestClearManagedNetworkLedgerPreservesOtherFragments(t *testing.T) {
 			builtin.IDNpcapBridge: {
 				{PluginID: builtin.IDNpcapBridge, Key: "npcap-bridge", Tokens: []string{"-netdev", "stream,id=reimsbridge0"}},
 			},
+			builtin.IDProxyBridge: {
+				{PluginID: builtin.IDProxyBridge, Key: "bridge-proxy-network", Tokens: []string{"-netdev", "stream,id=reimsproxy0"}},
+			},
 			builtin.IDGuestTools: {
 				{PluginID: builtin.IDGuestTools, Key: "guest-tools-network", Tokens: []string{"-netdev", "user,id=reimstools-net"}},
 				{PluginID: builtin.IDGuestTools, Key: "reimstools", Tokens: []string{"-drive", "id=reimstools"}},
@@ -135,6 +145,9 @@ func TestClearManagedNetworkLedgerPreservesOtherFragments(t *testing.T) {
 	}
 	if _, ok := after.Owners[builtin.IDNpcapBridge]; ok {
 		t.Fatal("expected npcap-bridge owner removed from ledger")
+	}
+	if _, ok := after.Owners[builtin.IDProxyBridge]; ok {
+		t.Fatal("expected proxy-bridge owner removed from ledger")
 	}
 	gt := after.Owners[builtin.IDGuestTools]
 	if len(gt) != 1 || gt[0].Key != "reimstools" {
@@ -158,5 +171,155 @@ func TestSameSocketPathNormalizesSlashesAndCase(t *testing.T) {
 	}
 	if !sameSocketPath("", "") || sameSocketPath("", `E:\a.sock`) {
 		t.Fatal("empty socket path comparison mismatch")
+	}
+}
+
+func TestProxyConfigInheritanceAndHostDNSConflict(t *testing.T) {
+	root := t.TempDir()
+	mgr, _, err := builtin.BootstrapKernel(builtin.KernelBootstrapOptions{
+		DataRoot:   root,
+		DataRootFn: func() string { return root },
+	})
+	if err != nil {
+		t.Fatalf("BootstrapKernel: %v", err)
+	}
+	defer mgr.Close()
+
+	// Global defaults + encrypted password.
+	if err := mgr.SetSettings(builtin.IDProxyBridge, "", map[string]any{
+		"protocol":    "http",
+		"proxy_host":  "127.0.0.1",
+		"proxy_port":  7890,
+		"username":    "global-user",
+		"password":    "global-secret",
+		"dns_mode":    "fake_ip",
+		"block_lan":   false,
+		"enable_udp":  false,
+	}); err != nil {
+		t.Fatalf("SetSettings global: %v", err)
+	}
+
+	// Per-VM override of port while inheriting global password & protocol.
+	vmKey := vmKeyForDriver(driver.BuiltinReimsMacOSDriverID, "vm1")
+	if err := mgr.SetSettings(builtin.IDProxyBridge, vmKey, map[string]any{
+		"proxy_port": 10808,
+	}); err != nil {
+		t.Fatalf("SetSettings vm1: %v", err)
+	}
+
+	a := &App{
+		cfg:       &config.Config{DataRoot: root},
+		pluginMgr: mgr,
+	}
+	cfg, err := a.proxyBridgeConfigForVM("vm1", "", "", "proxy.sock")
+	if err != nil {
+		t.Fatalf("proxyBridgeConfigForVM: %v", err)
+	}
+	if cfg.Protocol != "http" || cfg.Host != "127.0.0.1" || cfg.Port != 10808 ||
+		cfg.Username != "global-user" || cfg.Password != "global-secret" ||
+		cfg.DNSMode != "fake_ip" || cfg.BlockLAN {
+		t.Fatalf("unexpected merged proxy config: %+v", cfg)
+	}
+
+	// Explicit empty per-VM password override must NOT fall back to global DPAPI secret.
+	if err := mgr.SetSettings(builtin.IDProxyBridge, vmKey, map[string]any{
+		"password": "",
+	}); err != nil {
+		t.Fatalf("SetSettings empty vm1 password: %v", err)
+	}
+	clearedCfg, err := a.proxyBridgeConfigForVM("vm1", "", "", "proxy.sock")
+	if err != nil {
+		t.Fatalf("proxyBridgeConfigForVM after password clear: %v", err)
+	}
+	if clearedCfg.Password != "" {
+		t.Fatalf("explicitly cleared per-VM password leaked global secret: %q", clearedCfg.Password)
+	}
+
+	// HostDNS conflict detection blocks proxy mode until disabled.
+	vmDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(vmDir, "vm.toml"), []byte("[network]\nenabled = false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.checkProxyHostDNSConflict(vmDir); err != nil {
+		t.Fatalf("expected no HostDNS conflict initially, got %v", err)
+	}
+	if err := guesttools.SaveVMConfig(vmDir, guesttools.VMConfig{VMName: "vm1", Token: strings.Repeat("a", 32), HostDNSEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	err = a.checkProxyHostDNSConflict(vmDir)
+	var coded *i18n.CodedError
+	if !errors.As(err, &coded) || coded.Code != "E_NETWORK_PROXY_HOST_DNS_CONFLICT" {
+		t.Fatalf("expected E_NETWORK_PROXY_HOST_DNS_CONFLICT, got %v", err)
+	}
+}
+
+func TestLockProxyVMBridgeSerializesCaseInsensitiveVMAndFreesEntry(t *testing.T) {
+	a := &App{}
+	entered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	secondEntered := make(chan struct{})
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		unlock := a.lockProxyVMBridge("MacOS-VM")
+		close(entered)
+		<-releaseFirst
+		unlock()
+	}()
+	<-entered
+	go func() {
+		defer wg.Done()
+		unlock := a.lockProxyVMBridge("  macos-vm ")
+		close(secondEntered)
+		unlock()
+	}()
+
+	select {
+	case <-secondEntered:
+		t.Fatal("expected lockProxyVMBridge to serialize concurrent operations on same VM")
+	default:
+	}
+
+	close(releaseFirst)
+	wg.Wait()
+
+	remaining := 0
+	a.net.proxyVMLocks.Range(func(_, _ any) bool { remaining++; return true })
+	if remaining != 0 {
+		t.Fatalf("expected proxyVMLocks refcounted cleanup, got %d remaining entries", remaining)
+	}
+}
+
+func TestNormalizeCreateNetworkOpts(t *testing.T) {
+	proxyOpts := normalizeCreateNetworkOpts(reims.CreateOpts{NetworkMode: "proxy", SSHPort: 2222})
+	if proxyOpts.Network == nil || *proxyOpts.Network || proxyOpts.SSHPort != 0 {
+		t.Fatalf("proxy create opts leaked NAT/SSHPort: network=%v ssh=%d", proxyOpts.Network, proxyOpts.SSHPort)
+	}
+	bridgeOpts := normalizeCreateNetworkOpts(reims.CreateOpts{NetworkMode: "bridge", SSHPort: 2222})
+	if bridgeOpts.Network == nil || *bridgeOpts.Network || bridgeOpts.SSHPort != 0 {
+		t.Fatalf("bridge create opts leaked NAT/SSHPort: network=%v ssh=%d", bridgeOpts.Network, bridgeOpts.SSHPort)
+	}
+	natOpts := normalizeCreateNetworkOpts(reims.CreateOpts{NetworkMode: "nat", SSHPort: 2222})
+	if natOpts.Network == nil || !*natOpts.Network || natOpts.SSHPort != 2222 {
+		t.Fatalf("nat create opts should stay enabled with SSHPort=2222: network=%v ssh=%d", natOpts.Network, natOpts.SSHPort)
+	}
+}
+
+func TestHasActiveProxyBridgeChecksLiveState(t *testing.T) {
+	a := &App{}
+	if a.hasActiveProxyBridge("missing-vm") {
+		t.Fatal("missing bridge must not be reported active")
+	}
+	a.net.proxyBridges = map[string]*proxybridge.Bridge{
+		"stopped-vm": &proxybridge.Bridge{},
+	}
+	if a.hasActiveProxyBridge("stopped-vm") {
+		t.Fatal("bridge with nil stdin must not be reported active")
+	}
+	a.net.proxyBridgesStopped = true
+	if a.hasActiveProxyBridge("stopped-vm") {
+		t.Fatal("bridges must report inactive when proxyBridgesStopped is true")
 	}
 }

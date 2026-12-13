@@ -30,7 +30,7 @@ func ParseSizeGB(raw string) (float64, bool) {
 // ValidateCreate performs pre-save validation with localized issue messages.
 func ValidateCreate(o CreateOpts, rep host.Report, loc i18n.Locale) []ValidationIssue {
 	var issues []ValidationIssue
-	if o.NetworkMode != "" && o.NetworkMode != "off" && o.NetworkMode != "nat" && o.NetworkMode != "bridge" {
+	if o.NetworkMode != "" && o.NetworkMode != "off" && o.NetworkMode != "nat" && o.NetworkMode != "bridge" && o.NetworkMode != "proxy" {
 		issues = append(issues, ValidationIssue{Field: "network_mode", Code: "invalid_network_mode", Message: i18n.T(loc, "validate.invalid_network_mode")})
 	}
 	if o.NetworkMode == "bridge" && strings.TrimSpace(o.UplinkGUID) == "" {

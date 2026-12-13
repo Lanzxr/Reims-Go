@@ -1,0 +1,9 @@
+{
+  "group": "new",
+  "order": 0,
+  "authors": [
+    "Lanzxr"
+  ],
+  "zh": "新增内置 `builtin.network.proxy` 扩展与虚拟机「代理」网络模式，通过隔离 `AF_UNIX` 网桥强制经由用户配置的 SOCKS5 或 HTTP CONNECT 出口转发并支持运行中热切换。",
+  "en": "Add the built-in `builtin.network.proxy` extension and VM Proxy network mode, enforcing isolated `AF_UNIX` forwarding through user-configured SOCKS5 or HTTP CONNECT proxies with runtime hot-switching."
+}

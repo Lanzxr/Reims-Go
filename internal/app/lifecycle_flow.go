@@ -298,6 +298,7 @@ func (a *App) stopVMWithService(ctx context.Context, svc *vmlifecycle.Service, d
 			a.cancelRebootWatcher(ref.Name)
 			a.stopVMMonitor(ref.Name)
 			a.stopPacketBridge(ref.Name)
+			a.stopProxyBridge(ref.Name)
 			a.syncAspectLockTargets()
 		}
 		a.mu.Lock()
@@ -386,6 +387,7 @@ func (a *App) deleteVMContext(ctx context.Context, driverID, name string, keepFi
 			a.cancelRebootWatcher(ref.Name)
 			a.stopVMMonitor(ref.Name)
 			a.stopPacketBridge(ref.Name)
+			a.stopProxyBridge(ref.Name)
 		}
 		w := vmstart.LineWriter(func(line string) { a.emitVMLogForDriver(ref.DriverID, ref.Name, line) })
 		var deleteErr error
@@ -416,6 +418,7 @@ func (a *App) deleteVMContext(ctx context.Context, driverID, name string, keepFi
 			a.cancelRebootWatcher(ref.Name)
 			a.stopVMMonitor(ref.Name)
 			a.stopPacketBridge(ref.Name)
+			a.stopProxyBridge(ref.Name)
 		}
 		_ = a.StopAgentSession(ref.DriverID, ref.Name)
 		a.obs.telemetryMu.Lock()

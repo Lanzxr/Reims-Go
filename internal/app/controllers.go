@@ -13,6 +13,7 @@ import (
 	"github.com/Nwflower/reims-go/internal/packetbridge"
 	"github.com/Nwflower/reims-go/internal/plugin"
 	"github.com/Nwflower/reims-go/internal/plugin/market"
+	"github.com/Nwflower/reims-go/internal/proxybridge"
 	rt "github.com/Nwflower/reims-go/internal/runtime"
 	hostsvc "github.com/Nwflower/reims-go/internal/service/host"
 	runtimesvc "github.com/Nwflower/reims-go/internal/service/runtime"
@@ -102,6 +103,11 @@ type vmNetworkController struct {
 	packetMu              sync.Mutex
 	packetBridges         map[string]*packetbridge.Bridge
 	packetBridgesStopped  bool
+	proxyMu               sync.Mutex
+	proxyBridges          map[string]*proxybridge.Bridge
+	proxyBridgesStopped   bool
+	proxyVMLocks          sync.Map
+	proxyVMLocksMu        sync.Mutex
 	vmNetworkLocks        sync.Map
 	vmNetworkLocksMu      sync.Mutex
 	guestToolsConfigLocks sync.Map

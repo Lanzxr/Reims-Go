@@ -91,6 +91,30 @@ func TestNetworkModesAndUnixTokens(t *testing.T) {
 	if got := EffectiveNetworkMode(false, "", NetworkRecord{Corrupt: true, Pending: true}); got != "off" {
 		t.Fatalf("EffectiveNetworkMode(corrupt) = %q, want off", got)
 	}
+
+	// Proxy mode (AF_UNIX reimsproxy0) and intent-only proxy record.
+	proxySock := `E:\Data\vm\proxy.sock`
+	proxyTokens, err := ProxyBridgeUnixTokens(mac, proxySock)
+	if err != nil {
+		t.Fatalf("ProxyBridgeUnixTokens: %v", err)
+	}
+	proxyExtra := strings.Join(proxyTokens, " ")
+	if got := NetworkMode(false, proxyExtra); got != "proxy" {
+		t.Fatalf("NetworkMode(unix proxy) = %q, want proxy", got)
+	}
+	if got := ProxyBridgeSocket(proxyExtra); got != "E:/Data/vm/proxy.sock" {
+		t.Fatalf("ProxyBridgeSocket = %q, want E:/Data/vm/proxy.sock", got)
+	}
+	if err := VerifyNetworkCommand("qemu-system-x86_64 "+proxyExtra, "proxy"); err != nil {
+		t.Fatalf("VerifyNetworkCommand(unix proxy): %v", err)
+	}
+	if got := StripProxyBridgeArgs("-cpu host " + proxyExtra + " -usb"); got != "-cpu host -usb" {
+		t.Fatalf("StripProxyBridgeArgs = %q, want '-cpu host -usb'", got)
+	}
+	proxyRec := NetworkRecord{Version: 1, Mode: "proxy", SocketPath: proxySock}
+	if got := EffectiveNetworkMode(false, "-cpu host", proxyRec); got != "proxy" {
+		t.Fatalf("EffectiveNetworkMode(proxy intent) = %q, want proxy", got)
+	}
 }
 
 func TestReadNetworkRecordAndVMConfig(t *testing.T) {

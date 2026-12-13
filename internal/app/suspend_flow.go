@@ -63,6 +63,7 @@ func (a *App) SuspendVM(driverID, name string) error {
 		a.cancelRebootWatcherKey(key)
 		a.stopVMMonitor(ref.Name)
 		a.stopPacketBridge(ref.Name)
+		a.stopProxyBridge(ref.Name)
 		a.syncAspectLockTargets()
 	}
 	if gt != nil {

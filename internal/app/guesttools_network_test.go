@@ -67,6 +67,11 @@ func TestGuestToolsManagementPreservesSharedConfig(t *testing.T) {
 			t.Fatal("NAT 模式仍保留管理监听")
 		}
 	}
+
+	proxyBridge, err := a.loadAndRegisterGuestTools(srv, 19847, vm.Directory, vm.Name, 0, "proxy")
+	if err != nil || proxyBridge.ManagementOutSock == "" || proxyBridge.ManagementInSock == "" {
+		t.Fatalf("代理模式未建立 AF_UNIX 管理通道: %v (cfg=%+v)", err, proxyBridge)
+	}
 }
 
 func TestLegacyNetworkRejectedBeforeRestoreAndHotSwitch(t *testing.T) {

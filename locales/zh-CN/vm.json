@@ -1,6 +1,6 @@
 {
   "bridgeCreateCommandHint": "此命令创建基础配置；桥接由管理器随后应用，单独运行命令不会配置宿主出口",
-  "netBridge": "桥接网络",
+  "proxyCreateCommandHint": "此命令创建基础配置；独占代理网络由管理器随后应用，单独运行命令不会启动代理网桥",
   "showWindow": "显示窗口",
   "enterFullscreen": "进入全屏",
   "exitFullscreen": "退出全屏",
@@ -209,7 +209,6 @@
   "toastFileDelivered": "已发送 {name}",
   "toastPreventSleepOn": "已开启 macOS 防休眠守护",
   "toastPreventSleepOff": "已关闭 macOS 防休眠守护",
-  "netOff": "无网络",
   "specCPUTip": {
     "message": "{n, plural, other {处理器 # 核}}",
     "$comment": "虚拟机配置规格栏 CPU 悬停说明（停机态）"

@@ -155,6 +155,14 @@ func (a *App) initPluginsLocked(expectedRootGen *uint64) {
 				})
 			},
 			StopPacketBridges: a.closePacketBridges,
+			RestoreProxyBridges: func(ctx context.Context) func() {
+				return a.startProxyBridgeRestore(ctx, func(ctx context.Context) {
+					if a.dataRootUsable() {
+						a.registerExistingProxyBridges(ctx)
+					}
+				})
+			},
+			StopProxyBridges: a.closeProxyBridges,
 			OnInstallGuidesChanged: func() {
 				a.emitStateChanged()
 			},
@@ -560,6 +568,9 @@ func (a *App) onPluginSettingsChanged(pluginID, vmName string) {
 	a.syncInputFilters()
 	if pluginID == builtin.IDClipboard {
 		a.syncClipboardPolicies()
+	}
+	if pluginID == builtin.IDProxyBridge {
+		a.syncProxyBridges(vmName)
 	}
 	if vmName != "" && pluginID != "" {
 		a.mu.Lock()

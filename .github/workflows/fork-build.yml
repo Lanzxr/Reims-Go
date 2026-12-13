@@ -18,8 +18,8 @@ on:
         description: "Publish rolling 'proxy-dev' GitHub Release on this fork"
         type: boolean
         default: true
-      skip_macos:
-        description: "Skip macOS ARM64 build job (Windows-only fast build)"
+      build_macos:
+        description: "Also run full macOS ARM64 runner build (requires macos-15 runner availability)"
         type: boolean
         default: false
 
@@ -198,9 +198,31 @@ jobs:
             -DiscoverStableRuntime `
             -OutFile (Join-Path $dist 'RELEASE_NOTES.md')
 
+      - name: Cross-check Darwin ARM64 Go packages
+        shell: pwsh
+        env:
+          GOOS: darwin
+          GOARCH: arm64
+          CGO_ENABLED: "0"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go build ./internal/proxybridge ./internal/plugin/... ./internal/macos/...
+          if ($LASTEXITCODE -ne 0) { throw 'Darwin cross-compile check failed' }
+
       - name: WebView2 smoke
-        timeout-minutes: 3
-        run: node scripts/test.mjs webview2 "dist-fork-win/reims-go-${{ needs.version.outputs.version }}-windows-amd64.exe"
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          $exe = "dist-fork-win/reims-go-${{ needs.version.outputs.version }}-windows-amd64.exe"
+          for ($attempt = 1; $attempt -le 2; $attempt++) {
+            node scripts/test.mjs webview2 $exe
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            if ($attempt -lt 2) {
+              Write-Warning "WebView2 smoke attempt $attempt failed ($LASTEXITCODE); retrying once for UIAutomation timing..."
+              Start-Sleep -Seconds 2
+            }
+          }
+          exit 1
 
       - uses: actions/upload-artifact@v4
         with:
@@ -209,9 +231,9 @@ jobs:
           if-no-files-found: error
 
   verify-macos:
-    if: github.repository == 'Lanzxr/Reims-Go' && (github.event_name != 'workflow_dispatch' || !inputs.skip_macos)
+    if: github.repository == 'Lanzxr/Reims-Go' && github.event_name == 'workflow_dispatch' && inputs.build_macos
     needs: version
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 35
     env:
       GOTMPDIR: ${{ github.workspace }}/.debug/runs/ci

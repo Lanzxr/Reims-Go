@@ -1,0 +1,336 @@
+name: Fork Build & Release
+
+on:
+  push:
+    branches:
+      - feat/proxy-bridge-go
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - 'README.*.md'
+      - 'AGENTS.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
+      - '.github/readme/**'
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish rolling 'proxy-dev' GitHub Release on this fork"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOCACHE: ${{ github.workspace }}/.debug/cache/go-build
+
+jobs:
+  version:
+    if: github.repository == 'Lanzxr/Reims-Go'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      commit: ${{ steps.resolve.outputs.commit }}
+      base_tag: ${{ steps.resolve.outputs.base_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve fork build version
+        id: resolve
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          function Parse-StableSemVer([string]$v) {
+            if ($v -match '^v([0-9]+)\.([0-9]+)\.([0-9]+)$') {
+              return [PSCustomObject]@{
+                Tag   = $v
+                Major = [int]$Matches[1]
+                Minor = [int]$Matches[2]
+                Patch = [int]$Matches[3]
+              }
+            }
+            return $null
+          }
+
+          function Compare-SemVer($a, $b) {
+            if ($a.Major -ne $b.Major) { return [Math]::Sign($a.Major - $b.Major) }
+            if ($a.Minor -ne $b.Minor) { return [Math]::Sign($a.Minor - $b.Minor) }
+            return [Math]::Sign($a.Patch - $b.Patch)
+          }
+
+          $shortSha = (git rev-parse --short=7 HEAD).Trim()
+          $stableTags = @(
+            git tag --list 'v*' |
+              ForEach-Object { Parse-StableSemVer $_.Trim() } |
+              Where-Object { $_ -ne $null } |
+              Sort-Object Major, Minor, Patch -Descending
+          )
+          $latestStable = if ($stableTags.Count -gt 0) { $stableTags[0] } else { $null }
+
+          $codeVer = $null
+          $verFile = Get-Content -Raw -LiteralPath 'internal/version/version.go'
+          if ($verFile -match 'var\s+Version\s*=\s*"(v[0-9]+\.[0-9]+\.[0-9]+)"') {
+            $codeVer = Parse-StableSemVer $Matches[1]
+          }
+
+          if ($latestStable) {
+            if ($codeVer -and (Compare-SemVer $codeVer $latestStable) -gt 0) {
+              $nextBase = $codeVer.Tag
+            } else {
+              $nextBase = "v$($latestStable.Major).$($latestStable.Minor).$($latestStable.Patch + 1)"
+            }
+            $baseTag = $latestStable.Tag
+          } elseif ($codeVer) {
+            $nextBase = $codeVer.Tag
+            $baseTag = ''
+          } else {
+            $nextBase = 'v0.0.1'
+            $baseTag = ''
+          }
+
+          $forkVersion = "$nextBase-dev-proxy.$shortSha"
+          "version=$forkVersion" >> $env:GITHUB_OUTPUT
+          "commit=$shortSha" >> $env:GITHUB_OUTPUT
+          "base_tag=$baseTag" >> $env:GITHUB_OUTPUT
+          Write-Host "Resolved fork version: $forkVersion (baseTag=$baseTag)"
+
+  verify-windows:
+    if: github.repository == 'Lanzxr/Reims-Go'
+    needs: version
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Repo checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/changelog.mjs check
+          if ($LASTEXITCODE -ne 0) { throw 'Changelog check failed' }
+          node scripts/docs/adr-index.mjs check
+          if ($LASTEXITCODE -ne 0) { throw 'ADR index check failed' }
+          node scripts/debug/check.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Workspace hygiene check failed' }
+
+      - name: Install frontend dependencies
+        shell: pwsh
+        run: pnpm --dir frontend install --frozen-lockfile
+
+      - name: CI tests
+        shell: pwsh
+        run: node scripts/test.mjs ci
+
+      - name: Bundle frontend
+        shell: pwsh
+        run: pnpm --dir frontend bundle
+
+      - name: Install Wails CLI
+        shell: pwsh
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1
+
+      - name: Build & verify Windows x64 package
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+          FORK_VERSION: ${{ needs.version.outputs.version }}
+          FORK_COMMIT: ${{ needs.version.outputs.commit }}
+          BASE_TAG: ${{ needs.version.outputs.base_tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:FORK_VERSION
+          $dist = 'dist-fork-win'
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+          $verPkg = 'github.com/Nwflower/reims-go/internal/version'
+          $exeName = "reims-go-$ver-windows-amd64.exe"
+          wails build -s -trimpath -ldflags "-s -w -X $verPkg.Version=$ver" -o $exeName
+          if ($LASTEXITCODE -ne 0) { throw "wails build failed ($LASTEXITCODE)" }
+
+          $guiOut = Join-Path $dist $exeName
+          Copy-Item (Join-Path 'build\bin' $exeName) $guiOut
+          $zipOut = [IO.Path]::ChangeExtension($guiOut, '.zip')
+          Compress-Archive -LiteralPath @($guiOut, 'LICENSE', 'NOTICE.md') -DestinationPath $zipOut -CompressionLevel Optimal -Force
+
+          $lines = @(Get-Item -LiteralPath $guiOut, $zipOut | ForEach-Object {
+            $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          })
+          [IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS.txt'), ($lines -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
+          ./scripts/check-release-artifact.ps1 -Executable $guiOut -Version $ver -Package
+
+          New-Item -ItemType Directory -Force -Path .debug/runs/fork-release | Out-Null
+          & ./scripts/build-release-notes.ps1 `
+            -Tag $ver `
+            -Channel dev `
+            -PrevTag $env:BASE_TAG `
+            -Commit $env:FORK_COMMIT `
+            -Repo $env:GITHUB_REPOSITORY `
+            -DiscoverStableRuntime `
+            -OutFile (Join-Path $dist 'RELEASE_NOTES.md')
+
+      - name: WebView2 smoke
+        timeout-minutes: 3
+        run: node scripts/test.mjs webview2 "dist-fork-win/reims-go-${{ needs.version.outputs.version }}-windows-amd64.exe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fork-windows-amd64
+          path: dist-fork-win/*
+          if-no-files-found: error
+
+  verify-macos:
+    if: github.repository == 'Lanzxr/Reims-Go'
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      GOTMPDIR: ${{ github.workspace }}/.debug/runs/ci
+    steps:
+      - uses: actions/checkout@v4
+      - run: mkdir -p "$GOTMPDIR" "$GOCACHE"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/cache@v4
+        with:
+          path: .debug/cache/pnpm-store
+          key: ${{ runner.os }}-${{ runner.arch }}-pnpm10-${{ hashFiles('frontend/pnpm-lock.yaml') }}
+      - run: node scripts/debug/check.mjs
+      - run: pnpm --dir frontend --store-dir "$GITHUB_WORKSPACE/.debug/cache/pnpm-store" install --frozen-lockfile
+      - name: CI tests
+        run: node scripts/test.mjs ci
+      - name: Build and verify base ARM64 client
+        run: node scripts/build-macos.mjs
+      - name: Package versioned ARM64 tarball
+        env:
+          FORK_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-fork-mac stage-mac
+          VER="$FORK_VERSION"
+          VER_PKG="github.com/Nwflower/reims-go/internal/version"
+          CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build -trimpath -tags desktop,production -ldflags "-s -w -X ${VER_PKG}.Version=${VER}" -o stage-mac/reims-go .
+          lipo -archs stage-mac/reims-go | grep -qx 'arm64'
+          codesign --verify --strict --verbose=2 stage-mac/reims-go
+          ACTUAL="$(./stage-mac/reims-go version)"
+          if [ "$ACTUAL" != "reims-go $VER" ]; then
+            echo "Unexpected version output: $ACTUAL (want: reims-go $VER)" >&2
+            exit 1
+          fi
+          cp LICENSE NOTICE.md stage-mac/
+          ARCHIVE="dist-fork-mac/reims-go-${VER}-darwin-arm64.tar.gz"
+          tar -czf "$ARCHIVE" -C stage-mac reims-go LICENSE NOTICE.md
+          (cd dist-fork-mac && shasum -a 256 "reims-go-${VER}-darwin-arm64.tar.gz" > SHA256SUMS.mac.txt)
+      - run: go vet -tags desktop,production ./...
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fork-darwin-arm64
+          path: dist-fork-mac/*
+          if-no-files-found: error
+
+  publish-fork-release:
+    if: github.repository == 'Lanzxr/Reims-Go' && (github.event_name == 'push' || inputs.publish_release)
+    needs: [version, verify-windows, verify-macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: fork-*
+          path: release-bundle
+          merge-multiple: true
+
+      - name: Merge checksums and publish rolling proxy-dev release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORK_VERSION: ${{ needs.version.outputs.version }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $releaseTag = 'proxy-dev'
+          $ver = $env:FORK_VERSION
+          $dir = 'release-bundle'
+
+          $winSums = Get-Content -LiteralPath (Join-Path $dir 'SHA256SUMS.txt')
+          $macSums = Get-Content -LiteralPath (Join-Path $dir 'SHA256SUMS.mac.txt')
+          [IO.File]::WriteAllText((Join-Path $dir 'SHA256SUMS.txt'), ((@($winSums) + @($macSums)) -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
+          Remove-Item -LiteralPath (Join-Path $dir 'SHA256SUMS.mac.txt') -Force
+
+          $notesFile = Join-Path $dir 'RELEASE_NOTES.md'
+          $uploadDir = Join-Path $dir 'assets'
+          New-Item -ItemType Directory -Force -Path $uploadDir | Out-Null
+          Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.Name -ne 'RELEASE_NOTES.md' } | Move-Item -Destination $uploadDir
+
+          $files = @(Get-ChildItem -LiteralPath $uploadDir -File | Select-Object -ExpandProperty FullName)
+          $keepNames = @($files | ForEach-Object { [IO.Path]::GetFileName($_) })
+          $title = "Reims-Go Fork Proxy ($ver)"
+
+          git tag -f $releaseTag $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { throw "git tag -f $releaseTag failed" }
+          git push --force origin "refs/tags/$releaseTag"
+          if ($LASTEXITCODE -ne 0) { throw "git push --force refs/tags/$releaseTag failed" }
+
+          $exists = $true
+          $existingAssets = @()
+          try {
+            $relJson = gh release view $releaseTag --json assets 2>$null
+            if ($LASTEXITCODE -ne 0) {
+              $exists = $false
+            } else {
+              $existingAssets = @(($relJson | ConvertFrom-Json).assets)
+            }
+          } catch {
+            $exists = $false
+          }
+
+          if ($exists) {
+            gh release upload $releaseTag @files --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' }
+            foreach ($asset in $existingAssets) {
+              if ($keepNames -notcontains $asset.name) {
+                gh release delete-asset $releaseTag $asset.name --yes
+                if ($LASTEXITCODE -ne 0) { throw "gh release delete-asset $($asset.name) failed" }
+              }
+            }
+            gh release edit $releaseTag --target $env:GITHUB_SHA --prerelease --title $title --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw 'gh release edit failed' }
+          } else {
+            gh release create $releaseTag @files --target $env:GITHUB_SHA --prerelease --title $title --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
+          }

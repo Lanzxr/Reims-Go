@@ -18,6 +18,10 @@ on:
         description: "Publish rolling 'proxy-dev' GitHub Release on this fork"
         type: boolean
         default: true
+      skip_macos:
+        description: "Skip macOS ARM64 build job (Windows-only fast build)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -205,9 +209,9 @@ jobs:
           if-no-files-found: error
 
   verify-macos:
-    if: github.repository == 'Lanzxr/Reims-Go'
+    if: github.repository == 'Lanzxr/Reims-Go' && (github.event_name != 'workflow_dispatch' || !inputs.skip_macos)
     needs: version
-    runs-on: macos-15
+    runs-on: macos-14
     timeout-minutes: 35
     env:
       GOTMPDIR: ${{ github.workspace }}/.debug/runs/ci
@@ -261,7 +265,7 @@ jobs:
           if-no-files-found: error
 
   publish-fork-release:
-    if: github.repository == 'Lanzxr/Reims-Go' && (github.event_name == 'push' || inputs.publish_release)
+    if: always() && github.repository == 'Lanzxr/Reims-Go' && (github.event_name == 'push' || inputs.publish_release) && needs.verify-windows.result == 'success'
     needs: [version, verify-windows, verify-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -288,9 +292,14 @@ jobs:
           $dir = 'release-bundle'
 
           $winSums = Get-Content -LiteralPath (Join-Path $dir 'SHA256SUMS.txt')
-          $macSums = Get-Content -LiteralPath (Join-Path $dir 'SHA256SUMS.mac.txt')
-          [IO.File]::WriteAllText((Join-Path $dir 'SHA256SUMS.txt'), ((@($winSums) + @($macSums)) -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
-          Remove-Item -LiteralPath (Join-Path $dir 'SHA256SUMS.mac.txt') -Force
+          $allSums = @($winSums)
+          $macSumsPath = Join-Path $dir 'SHA256SUMS.mac.txt'
+          if (Test-Path -LiteralPath $macSumsPath) {
+            $macSums = Get-Content -LiteralPath $macSumsPath
+            $allSums += @($macSums)
+            Remove-Item -LiteralPath $macSumsPath -Force
+          }
+          [IO.File]::WriteAllText((Join-Path $dir 'SHA256SUMS.txt'), ($allSums -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
 
           $notesFile = Join-Path $dir 'RELEASE_NOTES.md'
           $uploadDir = Join-Path $dir 'assets'

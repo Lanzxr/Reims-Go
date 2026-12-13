@@ -118,17 +118,8 @@ func (a *App) ApplyVMSettings(opts reims.SetOpts) (err error) {
 			return networkmsg.Error("mode_managed", nil)
 		}
 		if opts.ExtraArgs != nil {
-			nextExtra := *opts.ExtraArgs
-			mismatch := reims.NetworkMode(false, nextExtra) == "custom"
-			if cur.NetworkMode == "bridge" {
-				mismatch = mismatch ||
-					!sameSocketPath(reims.PacketBridgeSocket(nextExtra), reims.PacketBridgeSocket(cur.ExtraArgs)) ||
-					reims.PacketBridgePort(nextExtra) != reims.PacketBridgePort(cur.ExtraArgs)
-			} else {
-				mismatch = mismatch || !sameSocketPath(reims.ProxyBridgeSocket(nextExtra), reims.ProxyBridgeSocket(cur.ExtraArgs))
-			}
-			if mismatch {
-				return networkmsg.Error("parameters_managed", nil)
+			if err := validateManagedNetworkExtraArgs(cur.NetworkMode, cur.ExtraArgs, *opts.ExtraArgs); err != nil {
+				return err
 			}
 		}
 	}
@@ -184,6 +175,21 @@ func (a *App) ApplyVMSettings(opts reims.SetOpts) (err error) {
 	a.recordVMSettingsApplied(key, opts.Name, pendingCount)
 	a.emitVMLog(opts.Name, "Updated VM settings for "+opts.Name)
 	a.emitStateChanged()
+	return nil
+}
+
+func validateManagedNetworkExtraArgs(curMode, curExtra, nextExtra string) error {
+	nextMode := reims.NetworkMode(false, nextExtra)
+	if nextMode == "custom" || ((nextMode == "bridge" || nextMode == "proxy") && nextMode != curMode) {
+		return networkmsg.Error("parameters_managed", nil)
+	}
+	if curMode == "bridge" && (!sameSocketPath(reims.PacketBridgeSocket(nextExtra), reims.PacketBridgeSocket(curExtra)) ||
+		reims.PacketBridgePort(nextExtra) != reims.PacketBridgePort(curExtra)) {
+		return networkmsg.Error("parameters_managed", nil)
+	}
+	if curMode == "proxy" && !sameSocketPath(reims.ProxyBridgeSocket(nextExtra), reims.ProxyBridgeSocket(curExtra)) {
+		return networkmsg.Error("parameters_managed", nil)
+	}
 	return nil
 }
 

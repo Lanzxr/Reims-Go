@@ -316,10 +316,36 @@ func TestHasActiveProxyBridgeChecksLiveState(t *testing.T) {
 		"stopped-vm": &proxybridge.Bridge{},
 	}
 	if a.hasActiveProxyBridge("stopped-vm") {
-		t.Fatal("bridge with nil stdin must not be reported active")
+		t.Fatal("inactive bridge must not be reported active")
 	}
 	a.net.proxyBridgesStopped = true
 	if a.hasActiveProxyBridge("stopped-vm") {
 		t.Fatal("bridges must report inactive when proxyBridgesStopped is true")
+	}
+}
+
+func TestValidateManagedNetworkExtraArgsRejectsCrossMode(t *testing.T) {
+	proxyTokens, err := reims.ProxyBridgeUnixTokens("52:54:00:aa:bb:cc", "/tmp/reims-proxy.sock")
+	if err != nil {
+		t.Fatalf("ProxyBridgeUnixTokens: %v", err)
+	}
+	bridgeTokens, err := reims.PacketBridgeUnixTokens("52:54:00:aa:bb:cc", "/tmp/reims-bridge.sock")
+	if err != nil {
+		t.Fatalf("PacketBridgeUnixTokens: %v", err)
+	}
+	proxyExtra := strings.Join(proxyTokens, " ")
+	bridgeExtra := strings.Join(bridgeTokens, " ")
+
+	if err := validateManagedNetworkExtraArgs("proxy", proxyExtra, proxyExtra); err != nil {
+		t.Fatalf("matching proxy extra args rejected: %v", err)
+	}
+	if err := validateManagedNetworkExtraArgs("bridge", bridgeExtra, bridgeExtra); err != nil {
+		t.Fatalf("matching bridge extra args rejected: %v", err)
+	}
+	if err := validateManagedNetworkExtraArgs("proxy", proxyExtra, bridgeExtra); err == nil {
+		t.Fatal("expected error when injecting bridge args while proxy mode is managed")
+	}
+	if err := validateManagedNetworkExtraArgs("bridge", bridgeExtra, proxyExtra); err == nil {
+		t.Fatal("expected error when injecting proxy args while bridge mode is managed")
 	}
 }

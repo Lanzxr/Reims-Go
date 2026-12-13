@@ -15,11 +15,10 @@ import (
 	"github.com/Nwflower/reims-go/internal/packetbridge"
 )
 
-const peerAuthTimeout = 5 * time.Second
-
-// ErrUpdateQueued indicates a validated proxy update was queued because the bridge
-// is not currently accepting immediate writes (preserved for API compatibility).
-var ErrUpdateQueued = errors.New("proxy bridge is restarting; update queued for restart")
+const (
+	peerAuthTimeout  = 5 * time.Second
+	maxAcceptRetries = 3
+)
 
 // Bridge owns one active in-process gVisor AF_UNIX network bridge for a single VM.
 type Bridge struct {
@@ -115,6 +114,8 @@ func Open(cfg Config, logFn func(string)) (*Bridge, error) {
 
 func (b *Bridge) acceptLoop(ln net.Listener) {
 	defer close(b.doneCh)
+	retries := 0
+	delay := 5 * time.Millisecond
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -127,11 +128,27 @@ func (b *Bridge) acceptLoop(ln net.Listener) {
 			if closed {
 				return
 			}
-			if b.logFn != nil {
-				b.logFn(fmt.Sprintf("[reims-proxy-bridge] accept error: %v", err))
+			if retries < maxAcceptRetries {
+				if retries == 0 && b.logFn != nil {
+					b.logFn(fmt.Sprintf("[reims-proxy-bridge] accept error (retrying): %v", err))
+				}
+				retries++
+				select {
+				case <-b.ctx.Done():
+					return
+				case <-time.After(delay):
+				}
+				delay *= 2
+				continue
 			}
+			if b.logFn != nil {
+				b.logFn(fmt.Sprintf("[reims-proxy-bridge] accept loop failed permanently: %v", err))
+			}
+			b.failAcceptLoop(ln)
 			return
 		}
+		retries = 0
+		delay = 5 * time.Millisecond
 
 		cfg := b.Config()
 		if !cfg.AllowUnauthenticated {
@@ -160,6 +177,24 @@ func (b *Bridge) Config() Config {
 	return b.cfg
 }
 
+// failAcceptLoop marks the bridge inactive without waiting on doneCh (to avoid
+// self-deadlock inside acceptLoop) and releases listener/socket ownership.
+func (b *Bridge) failAcceptLoop(ln net.Listener) {
+	b.mu.Lock()
+	b.active = false
+	b.closed = true
+	sock := b.cfg.SocketPath
+	cancel := b.cancel
+	b.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	_ = ln.Close()
+	if sock != "" {
+		b.removeOwnedSocket(sock)
+	}
+}
+
 // IsActive reports whether the bridge has not been closed and is currently serving.
 func (b *Bridge) IsActive() bool {
 	if b == nil {
@@ -168,11 +203,6 @@ func (b *Bridge) IsActive() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return !b.closed && b.active
-}
-
-// DesiredConfig returns the active configuration.
-func (b *Bridge) DesiredConfig() Config {
-	return b.Config()
 }
 
 func (b *Bridge) SocketPath() string {
@@ -214,7 +244,6 @@ func inheritLaunchFields(base, next Config) Config {
 	next.VMDir = base.VMDir
 	next.QEMUPath = base.QEMUPath
 	next.AllowUnauthenticated = base.AllowUnauthenticated
-	next.DataRoot = base.DataRoot
 	if next.GuestMAC == "" {
 		next.GuestMAC = base.GuestMAC
 	}

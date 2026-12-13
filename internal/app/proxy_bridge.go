@@ -232,7 +232,6 @@ func sameProxyRuntimeConfig(a, b proxybridge.Config) bool {
 func (a *App) proxyBridgeConfigForVM(name, vmDir, mac, sockPath string) (proxybridge.Config, error) {
 	a.mu.Lock()
 	mgr := a.pluginMgr
-	root := a.cfg.DataRoot
 	a.mu.Unlock()
 
 	cfg := proxybridge.Config{
@@ -248,7 +247,6 @@ func (a *App) proxyBridgeConfigForVM(name, vmDir, mac, sockPath string) (proxybr
 		SocketPath:    sockPath,
 		VMDir:         vmDir,
 		QEMUPath:      a.activeQemuPath(),
-		DataRoot:      root,
 	}
 	if mgr != nil {
 		vmKey := vmKeyForDriver(driver.BuiltinReimsMacOSDriverID, name)
@@ -421,20 +419,15 @@ func (a *App) syncProxyBridges(changedVMKey string) {
 			continue
 		}
 		cur := b.Config()
-		desired := b.DesiredConfig()
 		next, err := a.proxyBridgeConfigForVM(name, cur.VMDir, cur.GuestMAC, cur.SocketPath)
 		if err != nil {
 			a.emitVMLog(name, networkmsg.Text(a.locale(), "log.proxy_config_invalid"))
 			continue
 		}
-		if sameProxyRuntimeConfig(desired, next) {
+		if sameProxyRuntimeConfig(cur, next) {
 			continue
 		}
 		if err := b.UpdateProxy(next); err != nil {
-			if errors.Is(err, proxybridge.ErrUpdateQueued) {
-				a.emitVMLog(name, networkmsg.Text(a.locale(), "log.proxy_hotswitch_queued", "protocol", strings.ToUpper(next.Protocol), "endpoint", fmt.Sprintf("%s:%d", next.Host, next.Port)))
-				continue
-			}
 			a.emitVMLog(name, networkmsg.Text(a.locale(), "log.proxy_hotswitch_failed")+" "+networkmsg.Localize(err, a.locale()).Error())
 			continue
 		}

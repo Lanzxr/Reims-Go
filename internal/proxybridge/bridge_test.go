@@ -123,7 +123,7 @@ func TestOpenEnsureUpdateAndClose(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpdateProxy: %v", err)
 	}
-	got := b.DesiredConfig()
+	got := b.Config()
 	if got.Protocol != "http" || got.Port != 7890 || got.DNSMode != "fake_ip" || got.DNSUpstream != "8.8.8.8:53" || got.SocketPath != sock {
 		t.Fatalf("unexpected updated config: %+v", got)
 	}
@@ -195,5 +195,42 @@ func TestCloseSkipsUnlinkWhenNewerBridgeOwnsSocket(t *testing.T) {
 	b1.Close()
 	if _, err := os.Stat(sock); err != nil {
 		t.Fatalf("closing old bridge unlinked newer bridge socket: %v", err)
+	}
+}
+
+func TestBridgeMarksInactiveOnAcceptLoopFailure(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "accept-fail.sock")
+	b, err := Open(Config{
+		Protocol:             "socks5",
+		Host:                 "127.0.0.1",
+		Port:                 1080,
+		SocketPath:           sock,
+		AllowUnauthenticated: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer b.Close()
+
+	b.mu.Lock()
+	ln := b.listener
+	b.mu.Unlock()
+	if ln == nil {
+		t.Fatal("expected non-nil listener")
+	}
+	// Closing the underlying listener externally simulates permanent accept failure
+	// without calling Close(). acceptLoop must mark the bridge inactive & clean up.
+	_ = ln.Close()
+
+	select {
+	case <-b.doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for acceptLoop to exit on permanent error")
+	}
+	if b.IsActive() {
+		t.Fatal("expected IsActive() == false after acceptLoop exited on permanent error")
+	}
+	if _, err := os.Stat(sock); !os.IsNotExist(err) {
+		t.Fatalf("expected socket %s to be cleaned up after accept failure, got %v", sock, err)
 	}
 }

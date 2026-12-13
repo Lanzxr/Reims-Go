@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -90,7 +89,7 @@ func (e *engine) handleTCPForward(ctx context.Context, r *tcp.ForwarderRequest) 
 	e.tcpCount.Add(1)
 	defer e.tcpCount.Add(-1)
 
-	if allowGatewayDNS && cfg.DNSMode == "fake_ip" {
+	if allowGatewayDNS {
 		var wq waiter.Queue
 		ep, tcperr := r.CreateEndpoint(&wq)
 		if tcperr != nil {
@@ -102,21 +101,11 @@ func (e *engine) handleTCPForward(ctx context.Context, r *tcp.ForwarderRequest) 
 		fp := &flowPair{guest: guestConn}
 		e.registerFlow(fp)
 		defer e.unregisterFlow(fp)
-		e.serveLocalFakeDNSTCP(ctx, guestConn)
+		e.serveGatewayDNSTCP(ctx, guestConn)
 		return
 	}
 
-	var target proxyTarget
-	if allowGatewayDNS {
-		upstream, err := netip.ParseAddrPort(cfg.DNSUpstream)
-		if err != nil {
-			r.Complete(true)
-			return
-		}
-		target = proxyTarget{ip: upstream.Addr(), port: upstream.Port()}
-	} else {
-		target = resolveTarget(dstIP, dstPort, cfg.DNSMode, e.fakePool, e.domainCache)
-	}
+	target := resolveTarget(dstIP, dstPort, cfg.DNSMode, e.fakePool, e.domainCache)
 
 	dialCtx, dialCancel := context.WithCancel(ctx)
 	fp := &flowPair{cancel: dialCancel}
@@ -228,7 +217,7 @@ func relayBidirectional(ctx context.Context, guestConn, upConn net.Conn, idle ti
 	wg.Wait()
 }
 
-func (e *engine) serveLocalFakeDNSTCP(ctx context.Context, conn *gonet.TCPConn) {
+func (e *engine) serveGatewayDNSTCP(ctx context.Context, conn *gonet.TCPConn) {
 	defer func() { _ = conn.Close() }()
 	done := make(chan struct{})
 	go func() {
@@ -255,10 +244,7 @@ func (e *engine) serveLocalFakeDNSTCP(ctx context.Context, conn *gonet.TCPConn) 
 		if _, err := io.ReadFull(conn, query); err != nil {
 			return
 		}
-		rep, ok := e.fakePool.answerQuery(query)
-		if !ok {
-			rep, ok = buildServfail(query)
-		}
+		rep, ok := e.resolveGatewayDNSTCPQuery(ctx, query)
 		if !ok || len(rep) > 65535 {
 			continue
 		}
@@ -271,4 +257,57 @@ func (e *engine) serveLocalFakeDNSTCP(ctx context.Context, conn *gonet.TCPConn) 
 		}
 		replies++
 	}
+}
+
+func (e *engine) resolveGatewayDNSTCPQuery(ctx context.Context, query []byte) ([]byte, bool) {
+	cfg := e.currentConfig()
+	if cfg.DNSMode == "fake_ip" {
+		if rep, ok := e.fakePool.answerQuery(query); ok {
+			return rep, true
+		}
+		return buildServfail(query)
+	}
+
+	q, ok := parseDNSQuery(query)
+	if !ok {
+		return buildFormerr(query)
+	}
+	if !isSafeRoutableDomain(q.qname) {
+		return buildRefused(query)
+	}
+
+	e.dnsMu.Lock()
+	if cached, hit := e.dnsCache.lookup(query, time.Now()); hit {
+		e.dnsMu.Unlock()
+		e.domainCache.recordResponse(cached)
+		return cached, true
+	}
+	epoch := e.dnsEpoch
+	select {
+	case e.dnsSem <- struct{}{}:
+	default:
+		e.dnsMu.Unlock()
+		return buildServfail(query)
+	}
+	e.dnsMu.Unlock()
+
+	rawReply, err := func() ([]byte, error) {
+		defer func() { <-e.dnsSem }()
+		return resolveDNSViaProxy(ctx, query, cfg, defaultConnectTimeout)
+	}()
+	if err != nil {
+		return buildServfail(query)
+	}
+
+	e.dnsMu.Lock()
+	if e.dnsEpoch == epoch {
+		e.dnsCache.insert(rawReply, time.Now())
+	}
+	e.dnsMu.Unlock()
+	e.domainCache.recordResponse(rawReply)
+
+	if adapted, ok := adaptDNSReplyMaxLen(query, rawReply, maxTCPDNSMsgLen); ok {
+		return adapted, true
+	}
+	return buildServfail(query)
 }

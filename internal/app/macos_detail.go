@@ -188,3 +188,82 @@ func (a *App) GetVMMacOS(name string) string {
 	}
 	return reims.ReadReleaseRecord(dir)
 }
+
+func (a *App) prepareProxyNetwork(ctx context.Context, c networkControlClient, d reims.VMDetail, record reims.NetworkRecord, preserveExisting bool) error {
+	if record.Corrupt {
+		return networkmsg.Error("record_invalid", nil)
+	}
+	if record.Pending {
+		return networkmsg.Error("packet_pending", nil)
+	}
+	if err := a.checkProxyHostDNSConflict(d.Directory); err != nil {
+		return err
+	}
+	var sockPath string
+	if preserveExisting {
+		if err := requireExistingUnixNetwork(d); err != nil {
+			return err
+		}
+		sockPath = normalizeSocketPath(reims.ProxyBridgeSocket(d.ExtraArgs))
+		if sockPath == "" {
+			return networkmsg.Error("packet_pending", nil)
+		}
+	} else {
+		sockPath = normalizeSocketPath(record.SocketPath)
+		if sockPath == "" {
+			sockPath = reims.VMUnixSocketPath(d.Directory, a.tempDir(), d.Name, "proxy.sock")
+		}
+		if !sameSocketPath(record.SocketPath, sockPath) || record.Mode != "proxy" {
+			if err := reims.SaveNetworkRecord(d.Directory, reims.NetworkRecord{Version: 1, Mode: "proxy", SocketPath: sockPath}); err != nil {
+				return err
+			}
+		}
+	}
+	mac, err := resolveVMNetworkMAC(ctx, c, d)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err = a.ensureProxyBridge(d.Name, d.Directory, mac, sockPath)
+	return err
+}
+
+func (a *App) registerExistingProxyBridges(ctx context.Context) {
+	if ctx.Err() != nil || !a.proxyPluginEnabled() {
+		return
+	}
+	c, err := a.client()
+	if err != nil {
+		return
+	}
+	vms, err := c.List(ctx)
+	if err != nil {
+		return
+	}
+	checkedProxy := false
+	for _, vm := range vms {
+		if ctx.Err() != nil {
+			return
+		}
+		if vm.State != "running" {
+			continue
+		}
+		d, err := c.Show(ctx, vm.Name)
+		if err != nil || reims.ProxyBridgeSocket(d.ExtraArgs) == "" {
+			continue
+		}
+		checkedProxy = true
+		record, err := reims.ReadNetworkRecord(d.Directory)
+		if err == nil {
+			err = a.prepareProxyNetwork(ctx, c, d, record, true)
+		}
+		if err != nil {
+			a.emitVMLog(vm.Name, networkmsg.Text(a.locale(), "log.proxy_restore_failed")+" "+networkmsg.Localize(err, a.locale()).Error())
+		}
+	}
+	if checkedProxy {
+		a.emitStateChanged()
+	}
+}

@@ -59,14 +59,18 @@
 
 本仓库已切换为个人独立维护模式：不再向上游提交 PR，`origin` 指向个人 Fork（`Lanzxr/Reims-Go`），`upstream` 指向原仓库（`Nwflower/Reims-Go` 且推送地址设为 `DISABLED` 防误推）。
 
-- 自动构建发布工作流：[fork-build.yml](../.github/workflows/fork-build.yml)，在推送到 `feat/proxy-bridge-go` 或手动触发时仅在 `Lanzxr/Reims-Go` 运行完整 Windows x64 + macOS ARM64 测试与打包，并滚动发布到个人 Fork 的 `proxy-dev` 预发布版本。
+- 本地一键构建与发布脚本：[build-fork-local.ps1](../scripts/build-fork-local.ps1)，直接在本机完成测试、前端打包与 `build/bin/reims-go.exe` 编译（支持 `-Package` / `-PublishRelease` 通过 `gh` 推送至 `proxy-dev`，零 GitHub Actions 额度消耗）。
+- 手动备用工作流：[fork-build.yml](../.github/workflows/fork-build.yml)（仅保留 `workflow_dispatch` 手动触发，已关闭推送自动触发与 Fork Actions 开关以节省额度）。
 - 本地一键同步脚本：[sync-upstream.ps1](../scripts/sync-upstream.ps1)，安全拉取 `upstream/main`、更新 `origin/main` 并将 `feat/proxy-bridge-go` 变基推送到 `origin`。
 
 手工命令如下：
 
 ```powershell
-# 一键从 upstream/main 同步、校验并推送到个人 Fork（触发 Fork Build & Release）
+# 一键从 upstream/main 同步、校验并推送到个人 Fork
 powershell -File ./scripts/sync-upstream.ps1 -Verify
+
+# 本机构建 reims-go.exe（可选加上 -Package 打包，或 -PublishRelease 上传至 proxy-dev）
+powershell -File ./scripts/build-fork-local.ps1 -SkipTests
 
 # 或手动执行：
 git fetch upstream

@@ -1,17 +1,6 @@
 name: Fork Build & Release
 
 on:
-  push:
-    branches:
-      - feat/proxy-bridge-go
-    paths-ignore:
-      - 'docs/**'
-      - 'README.md'
-      - 'README.*.md'
-      - 'AGENTS.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - '.github/readme/**'
   workflow_dispatch:
     inputs:
       publish_release:

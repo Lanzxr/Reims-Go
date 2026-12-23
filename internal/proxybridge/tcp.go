@@ -275,6 +275,9 @@ func (e *engine) resolveGatewayDNSTCPQuery(ctx context.Context, query []byte) ([
 	if !isSafeRoutableDomain(q.qname) {
 		return buildRefused(query)
 	}
+	if isLocalNonInternetDomain(q.qname) {
+		return buildNXDOMAIN(query)
+	}
 
 	e.dnsMu.Lock()
 	if cached, hit := e.dnsCache.lookup(query, time.Now()); hit {
@@ -293,7 +296,7 @@ func (e *engine) resolveGatewayDNSTCPQuery(ctx context.Context, query []byte) ([
 
 	rawReply, err := func() ([]byte, error) {
 		defer func() { <-e.dnsSem }()
-		return resolveDNSViaProxy(ctx, query, cfg, defaultConnectTimeout)
+		return e.resolveUpstreamDNS(ctx, query, cfg)
 	}()
 	if err != nil {
 		return buildServfail(query)

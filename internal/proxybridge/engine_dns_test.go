@@ -6,8 +6,11 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -477,5 +480,163 @@ func TestTCPDNSPopulatesDomainCacheAndPreservesLargeReply(t *testing.T) {
 	adaptedTCP, ok := adaptDNSReplyMaxLen(q2, largeRaw, maxTCPDNSMsgLen)
 	if !ok || len(adaptedTCP) != len(largeRaw) || (adaptedTCP[2]&0x02) != 0 {
 		t.Fatalf("expected untruncated TCP reply, got ok=%v len=%d flags=%#x", ok, len(adaptedTCP), adaptedTCP[2])
+	}
+}
+
+func TestDNSLocalShortCircuitAndFakeIPNonARecords(t *testing.T) {
+	cfg := Config{
+		Protocol:    "socks5",
+		Host:        "127.0.0.1",
+		Port:        1, // unreachable: local queries must never dial proxy
+		DNSMode:     "proxy_tcp",
+		DNSUpstream: "1.1.1.1:53",
+	}
+	eng := newEngine(cfg, nil)
+	ctrlCh := make(chan []byte, 8)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	for _, dom := range []string{"_http._tcp.local", "1.0.77.10.in-addr.arpa", "_dns-sd._udp.0.77.0.10.in-addr.arpa", "wpad"} {
+		q := buildTestDNSQuery(0x3131, dom, qtypeA)
+		eng.handleDNSUDP(ctx, testGuestMAC, cfg, testGuestIP, 54001, testGatewayIP, dnsPort, q, ctrlCh)
+		frame := <-ctrlCh
+		if rcode := frame[14+20+8+3] & 0x0F; rcode != 3 {
+			t.Fatalf("%s UDP rcode = %d, want 3 (NXDOMAIN)", dom, rcode)
+		}
+		tcpRep, ok := eng.resolveGatewayDNSTCPQuery(ctx, q)
+		if !ok || (tcpRep[3]&0x0F) != 3 {
+			t.Fatalf("%s TCP rcode = %d (ok=%v), want 3 (NXDOMAIN)", dom, tcpRep[3]&0x0F, ok)
+		}
+	}
+
+	// Fake-IP mode: HTTPS (Type 65) / SVCB (Type 64) must return empty NOERROR instead of SERVFAIL.
+	qHTTPS := buildTestDNSQuery(0x4141, "apple.com", 65)
+	repHTTPS, ok := eng.fakePool.answerQuery(qHTTPS)
+	if !ok || (repHTTPS[3]&0x0F) != 0 || binary.BigEndian.Uint16(repHTTPS[6:8]) != 0 {
+		t.Fatalf("fake_ip HTTPS reply ok=%v rcode=%d ancount=%d, want NOERROR NODATA", ok, repHTTPS[3]&0x0F, binary.BigEndian.Uint16(repHTTPS[6:8]))
+	}
+	qLocal := buildTestDNSQuery(0x4242, "10.0.77.10.in-addr.arpa", 12)
+	repLocal, ok := eng.fakePool.answerQuery(qLocal)
+	if !ok || (repLocal[3]&0x0F) != 3 {
+		t.Fatalf("fake_ip private PTR reply ok=%v rcode=%d, want NXDOMAIN", ok, repLocal[3]&0x0F)
+	}
+}
+
+func TestProxyDNSHedgedFailoverAndStickyFastPath(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	var cfDials atomic.Int32
+	var googleDials atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				r := bufio.NewReader(conn)
+				reqLine, err := r.ReadString('\n')
+				if err != nil {
+					return
+				}
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil || line == "\r\n" || line == "\n" {
+						break
+					}
+				}
+				if strings.Contains(reqLine, "8.8.8.8:53") {
+					googleDials.Add(1)
+					_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+					var hdr [2]byte
+					if _, err := io.ReadFull(r, hdr[:]); err != nil {
+						return
+					}
+					q := make([]byte, binary.BigEndian.Uint16(hdr[:]))
+					if _, err := io.ReadFull(r, q); err != nil {
+						return
+					}
+					rep, _ := buildIPReply(q, netip.MustParseAddr("93.184.216.34"), 120)
+					out := make([]byte, 2+len(rep))
+					binary.BigEndian.PutUint16(out[:2], uint16(len(rep)))
+					copy(out[2:], rep)
+					_, _ = conn.Write(out)
+					return
+				}
+				if strings.Contains(reqLine, "1.1.1.1:53") {
+					cfDials.Add(1)
+				}
+				_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+			}(c)
+		}
+	}()
+
+	cfg := Config{
+		Protocol:    "http",
+		Host:        "127.0.0.1",
+		Port:        ln.Addr().(*net.TCPAddr).Port,
+		DNSMode:     "proxy_tcp",
+		DNSUpstream: "1.1.1.1:53",
+	}
+	eng := newEngine(cfg, nil)
+	defer eng.dnsTransport.reset()
+
+	q1 := buildTestDNSQuery(0x5101, "first-new.example.com", qtypeA)
+	rep1, err := eng.resolveUpstreamDNS(context.Background(), q1, cfg)
+	if err != nil || binary.BigEndian.Uint16(rep1[0:2]) != 0x5101 {
+		t.Fatalf("expected failover to 8.8.8.8:53, got err=%v", err)
+	}
+	if cfDials.Load() != 1 || googleDials.Load() != 1 {
+		t.Fatalf("expected 1 cf dial and 1 google dial on first failover, got cf=%d google=%d", cfDials.Load(), googleDials.Load())
+	}
+
+	// Second query must use sticky fast-path (8.8.8.8:53) directly without touching 1.1.1.1:53.
+	q2 := buildTestDNSQuery(0x5102, "second-new.example.com", qtypeA)
+	rep2, err := eng.resolveUpstreamDNS(context.Background(), q2, cfg)
+	if err != nil || binary.BigEndian.Uint16(rep2[0:2]) != 0x5102 {
+		t.Fatalf("expected sticky fast-path hit, got err=%v", err)
+	}
+	if cfDials.Load() != 1 || googleDials.Load() != 2 {
+		t.Fatalf("expected sticky fast path to skip 1.1.1.1:53, got cf=%d google=%d", cfDials.Load(), googleDials.Load())
+	}
+}
+
+func TestQueryDoHViaProxyHTTP2(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/dns-message" {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		q, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "read err", http.StatusBadRequest)
+			return
+		}
+		rep, ok := buildIPReply(q, netip.MustParseAddr("142.250.190.78"), 60)
+		if !ok {
+			http.Error(w, "bad query", http.StatusBadRequest)
+			return
+		}
+		// Simulate DoH servers that zero TX ID on wire response; helper must restore query TX ID.
+		rep[0], rep[1] = 0, 0
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(rep)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	q := buildTestDNSQuery(0x8899, "doh.example.com", qtypeA)
+	rep, err := queryDoHViaProxy(context.Background(), srv.Client(), srv.URL+"/dns-query", q, 2*time.Second)
+	if err != nil {
+		t.Fatalf("queryDoHViaProxy: %v", err)
+	}
+	if binary.BigEndian.Uint16(rep[0:2]) != 0x8899 {
+		t.Fatalf("expected restored TX ID 0x8899, got %#x", binary.BigEndian.Uint16(rep[0:2]))
 	}
 }

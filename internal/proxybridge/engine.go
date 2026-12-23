@@ -23,9 +23,9 @@ import (
 const (
 	defaultMaxTCPConns     = 256
 	defaultMaxUDPSessions  = 64
-	maxInflightDNSQueries  = 64
+	maxInflightDNSQueries  = 96
 	maxDNSWaitersPerKey    = 16
-	guestCtrlQueueCap      = 128
+	guestCtrlQueueCap      = 256
 	guestDataQueueCap      = 512
 	tcpBufferSizeBytes     = 64 * 1024
 	tcpIdleTimeout         = 90 * time.Second
@@ -93,11 +93,12 @@ type engine struct {
 	domainCache *domainCache
 	fakePool    *fakeIPPool
 
-	dnsMu       sync.Mutex
-	dnsEpoch    uint64
-	dnsCache    *dnsResponseCache
-	inflightDNS map[dnsQueryKey]*inflightDNSEntry
-	dnsSem      chan struct{}
+	dnsMu        sync.Mutex
+	dnsEpoch     uint64
+	dnsCache     *dnsResponseCache
+	inflightDNS  map[dnsQueryKey]*inflightDNSEntry
+	dnsSem       chan struct{}
+	dnsTransport *proxyDNSManager
 
 	flowMu      sync.Mutex
 	activeFlows map[*flowPair]struct{}
@@ -124,6 +125,7 @@ func newEngine(cfg Config, logFn func(string)) *engine {
 		dnsCache:       newDNSResponseCache(dnsResponseCacheCap),
 		inflightDNS:    make(map[dnsQueryKey]*inflightDNSEntry),
 		dnsSem:         make(chan struct{}, maxInflightDNSQueries),
+		dnsTransport:   newProxyDNSManager(),
 		activeFlows:    make(map[*flowPair]struct{}),
 		udpSessions:    make(map[udpSessionKey]*udpSessionHandle),
 	}
@@ -165,6 +167,9 @@ func (e *engine) applyConfig(next Config) {
 		e.domainCache.clear()
 		e.closeAllActiveFlows()
 		e.closeAllUDPSessions()
+	}
+	if e.dnsTransport != nil {
+		e.dnsTransport.reset()
 	}
 }
 
@@ -222,6 +227,9 @@ func (e *engine) serveSession(ctx context.Context, conn net.Conn) {
 		e.ctrlMu.Unlock()
 		e.closeAllActiveFlows()
 		e.closeAllUDPSessions()
+		if e.dnsTransport != nil {
+			e.dnsTransport.closeIdle()
+		}
 	}()
 
 	var guestMAC [6]byte
@@ -486,6 +494,14 @@ func (e *engine) handleDNSUDP(
 		}
 		return
 	}
+	if isLocalNonInternetDomain(q.qname) {
+		if nxd, ok := buildNXDOMAIN(payload); ok {
+			if frame, ok := buildDNSUDPReplyFrame(guestMAC, e.netCfg, srcIP, dstIP, srcPort, dstPort, nxd); ok {
+				e.enqueueCtrl(ctrlCh, frame)
+			}
+		}
+		return
+	}
 
 	key := dnsQueryKey{qname: q.qname, qtype: q.qtype, qclass: q.qclass}
 	now := time.Now()
@@ -550,7 +566,7 @@ func (e *engine) handleDNSUDP(
 
 	go func() {
 		defer func() { <-e.dnsSem }()
-		reply, err := resolveDNSViaProxy(ctx, queryCopy, cfg, defaultConnectTimeout)
+		reply, err := e.resolveUpstreamDNS(ctx, queryCopy, cfg)
 
 		e.dnsMu.Lock()
 		if e.dnsEpoch != epoch {

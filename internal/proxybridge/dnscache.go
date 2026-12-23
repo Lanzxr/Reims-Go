@@ -13,12 +13,12 @@ import (
 )
 
 const (
-	dnsResponseCacheCap    = 512
+	dnsResponseCacheCap    = 1024
 	dnsMaxCacheTTL         = 120 * time.Second
 	dnsNodataCacheTTL      = 30 * time.Second
 	dnsNxdomainCacheTTL    = 15 * time.Second
 	dnsResolveTimeoutMin   = 100 * time.Millisecond
-	dnsResolveTimeoutMax   = 5 * time.Second
+	dnsResolveTimeoutMax   = 4 * time.Second
 	domainCacheCap         = 2048
 	fakeIPPoolCap          = 4096
 	fakeIPBase          u32 = 0xC612_0000 // 198.18.0.0/15
@@ -323,13 +323,18 @@ func (p *fakeIPPool) answerQuery(query []byte) ([]byte, bool) {
 	if !ok {
 		return nil, false
 	}
-	if q.qclass == qclassIN && (q.qtype == qtypeA || q.qtype == qtypeAAAA) && !isSafeRoutableDomain(q.qname) {
+	if !isSafeRoutableDomain(q.qname) {
 		return buildRefused(query)
+	}
+	if isLocalNonInternetDomain(q.qname) {
+		return buildNXDOMAIN(query)
 	}
 	if q.qclass == qclassIN && q.qtype == qtypeA {
 		return buildIPReply(query, p.allocate(q.qname), fakeIPDefaultTTL)
 	}
-	if q.qclass == qclassIN && q.qtype == qtypeAAAA {
+	if q.qclass == qclassIN {
+		// Return empty NOERROR (NODATA) for AAAA, HTTPS (65), SVCB (64), etc. so
+		// macOS mDNSResponder never enters 60s SERVFAIL backoff retries.
 		return buildEmptyNOERROR(query)
 	}
 	return buildServfail(query)

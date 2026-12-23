@@ -100,6 +100,10 @@ func buildEmptyNOERROR(query []byte) ([]byte, bool) {
 	return buildDNSHeaderReply(query, 0, 0, nil)
 }
 
+func buildNXDOMAIN(query []byte) ([]byte, bool) {
+	return buildDNSHeaderReply(query, 3, 0, nil)
+}
+
 func buildRefused(query []byte) ([]byte, bool) {
 	return buildDNSHeaderReply(query, 5, 0, nil)
 }
@@ -286,6 +290,83 @@ func isSafeRoutableDomain(domain string) bool {
 		}
 	}
 	return true
+}
+
+// isLocalNonInternetDomain detects Bonjour/DNS-SD discovery, single-label
+// unqualified names, and private reverse-DNS lookups (RFC 1918 / link-local /
+// CGNAT / ULA) so guest OS boot never stalls proxy DNS connections.
+func isLocalNonInternetDomain(domain string) bool {
+	lower := strings.ToLower(strings.TrimRight(domain, "."))
+	if lower == "" {
+		return false
+	}
+	if !strings.Contains(lower, ".") {
+		return true
+	}
+	for _, suffix := range []string{
+		"._tcp.local",
+		"._udp.local",
+		".local.arpa",
+		".home.arpa",
+		".localdomain",
+	} {
+		if strings.HasSuffix(lower, suffix) {
+			return true
+		}
+	}
+	if strings.Contains(lower, "._dns-sd._udp.") {
+		return true
+	}
+	if lower == "in-addr.arpa" || lower == "ip6.arpa" {
+		return true
+	}
+	if strings.HasSuffix(lower, ".in-addr.arpa") {
+		for _, prefix := range []string{
+			".10.in-addr.arpa",
+			".127.in-addr.arpa",
+			".0.in-addr.arpa",
+			".254.169.in-addr.arpa",
+			".168.192.in-addr.arpa",
+		} {
+			if strings.HasSuffix(lower, prefix) || lower == strings.TrimPrefix(prefix, ".") {
+				return true
+			}
+		}
+		for b := 16; b <= 31; b++ {
+			suffix := ".172.in-addr.arpa"
+			mid := string(byte('0'+b/10)) + string(byte('0'+b%10))
+			if strings.HasSuffix(lower, "."+mid+suffix) || lower == mid+suffix {
+				return true
+			}
+		}
+		for b := 64; b <= 127; b++ {
+			suffix := ".100.in-addr.arpa"
+			var digits string
+			if b >= 100 {
+				digits = string(byte('0'+b/100)) + string(byte('0'+(b/10)%10)) + string(byte('0'+b%10))
+			} else {
+				digits = string(byte('0'+b/10)) + string(byte('0'+b%10))
+			}
+			if strings.HasSuffix(lower, "."+digits+suffix) || lower == digits+suffix {
+				return true
+			}
+		}
+	}
+	if strings.HasSuffix(lower, ".ip6.arpa") {
+		for _, prefix := range []string{
+			".8.e.f.ip6.arpa",
+			".9.e.f.ip6.arpa",
+			".a.e.f.ip6.arpa",
+			".b.e.f.ip6.arpa",
+			".c.f.ip6.arpa",
+			".d.f.ip6.arpa",
+		} {
+			if strings.HasSuffix(lower, prefix) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func adaptDNSReply(query, rawReply []byte) ([]byte, bool) {

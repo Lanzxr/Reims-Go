@@ -24,6 +24,7 @@
 | 阶段 4：纯 Go 内嵌架构迁移 | `feat/proxy-bridge-go`（基于 `origin/main` `08fa112`） | 删除全部 Rust crate 及外部进程管理代码，使用内嵌 `gvisor.dev/gvisor` Netstack 构建 `internal/proxybridge`，实现进程内零开销热切换与全平台单二进制构建 |
 | 阶段 5：UI 与架构约束对齐 | `feat/proxy-bridge-go` | 补齐虚拟机检查器（`VMInspectorConfig`）代理模式控件与布局样式；通过 Go 文件 750 行限制、未用 i18n 键检查、Frontend typecheck/build 及实机热切换/断网验证 |
 | 阶段 6：PR #336 关闭与 Fork 自维护 | `feat/proxy-bridge-go` | 上游拒绝在主仓引入 `gvisor.dev/gvisor` 与新 Go 工具链要求并关闭 PR #336；将全部 6 项评审缺陷修复、遗留清理与全链路记录沉淀在个人 Fork 中长期维护 |
+| 阶段 7：同步上游 `v0.3.1` 与 DNS 快速通道 | `feat/proxy-bridge-go`（基于 `upstream/main` `c2d8e38`） | 完成上游 `v0.3.1` 变基同步；在 `internal/proxybridge` 加入 `.local`/内网 PTR 本地秒回 NXDOMAIN、`fake_ip` 非 A 记录返回 NOERROR NODATA、以及经代理的 HTTP/2 DoH 连接池 + 350ms 竞速故障转移，消除开机及新域名 ~60 秒解析卡顿 |
 
 ## 3. PR #336 评审缺陷与遗留清理清单
 
